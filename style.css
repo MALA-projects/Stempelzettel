@@ -172,3 +172,4 @@ dialog::backdrop { background: rgb(0 0 0 / 45%); }
 .vorschau { display: flex; flex-direction: column; gap: .2rem; }
 .knoepfe { display: flex; justify-content: flex-end; gap: .5rem; }
 .knoepfe .ok { border: 0; border-radius: 99px; padding: .75rem 1.3rem; font-weight: 600; cursor: pointer; }
+.knopflink { display: flex; align-items: center; justify-content: center; text-align: center; text-decoration: none; }

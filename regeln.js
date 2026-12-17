@@ -274,3 +274,28 @@ function mailText(tag, person, ende) {
   if (tag.bemerkung?.trim()) z.push('', `Bemerkung: ${tag.bemerkung}`);
   return z.join('\n') + '\n';
 }
+
+export function kalenderwoche(datum) {
+  const [j, m, t] = datum.split('-').map(Number);
+  const d = new Date(Date.UTC(j, m - 1, t));
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  const jahresbeginn = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return Math.ceil(((d - jahresbeginn) / 864e5 + 1) / 7);
+}
+
+/** Montag der Woche, in der [datum] liegt. */
+export function montagVon(datum) {
+  const [j, m, t] = datum.split('-').map(Number);
+  return tagePlus(datum, -((new Date(j, m - 1, t).getDay() + 6) % 7));
+}
+
+/** Für die Live-Ansicht: Was macht jemand gerade? art: problem | arbeitet | pause | fertig | aus */
+export function liveStatus(tag, heute) {
+  if (!tag) return { art: 'aus', text: 'Heute noch nicht eingestempelt' };
+  if (!istOffen(tag)) return { art: 'fertig', text: `Feierabend um ${hm(tag.ende)} Uhr` };
+  if (tag.datum !== heute) return { art: 'problem', text: `Tag vom ${datumKurz(tag.datum)} nicht abgeschlossen` };
+  const l = laufend(tag);
+  if (l?.art === 'pause') return { art: 'pause', text: `Pause seit ${hm(l.beginn)} Uhr` };
+  if (l) return { art: 'arbeitet', text: `${l.kunde}${l.taetigkeit ? ` (${l.taetigkeit})` : ''} seit ${hm(l.beginn)} Uhr` };
+  return { art: 'arbeitet', text: `Eingestempelt seit ${hm(tag.beginn)} Uhr, kein Auftrag` };
+}

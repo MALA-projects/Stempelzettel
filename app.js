@@ -2,6 +2,7 @@
 // geschickt. Ohne Netz wartet er und geht von selbst raus, sobald wieder Verbindung da ist.
 import firma from './firma.js';
 import * as R from './regeln.js';
+import { senden, Offline, esc } from './verbindung.js';
 
 // ---------------------------------------------------------------- Zustand
 
@@ -49,41 +50,6 @@ const neueId = () => Date.now().toString(36) + Math.random().toString(36).slice(
 
 // ---------------------------------------------------------------- Verbindung zum Google-Skript
 
-class Offline extends Error {}
-
-async function senden(nutzlast) {
-  if (window.STEMPEL_SERVER) { // Testumgebung
-    try {
-      return await window.STEMPEL_SERVER(nutzlast);
-    } catch {
-      throw new Offline();
-    }
-  }
-  const abbruch = new AbortController();
-  const zeitlimit = setTimeout(() => abbruch.abort(), 45000);
-  let antwort;
-  try {
-    // text/plain: Bei JSON würde der Browser erst nachfragen, und darauf antwortet Google nicht.
-    antwort = await fetch(firma.skriptUrl, {
-      method: 'POST',
-      body: JSON.stringify(nutzlast),
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      signal: abbruch.signal,
-    });
-  } catch {
-    throw new Offline();
-  } finally {
-    clearTimeout(zeitlimit);
-  }
-  if (antwort.status >= 500 || antwort.status === 429) throw new Offline();
-  try {
-    return await antwort.json();
-  } catch {
-    // Meist eine Google-Anmeldeseite, weil die Bereitstellung nicht für alle offen ist.
-    return { ok: false, fehler: 'Das Google-Skript ist nicht richtig erreichbar.' };
-  }
-}
-
 /** Überträgt alle wartenden Tage, einen nach dem anderen. */
 async function uebertragen() {
   if (L.laeuft || !S.anmeldung?.token) return;
@@ -120,6 +86,14 @@ async function uebertragen() {
         return;
       }
       L.fehler = null;
+      if (antwort.veraltet) {
+        // Das Büro (oder ein anderes Gerät) hat den Tag inzwischen geändert. Dessen Fassung gilt.
+        S.tage = [...S.tage.filter((t) => t.datum !== datum), antwort.tag].sort((a, b) => (a.datum < b.datum ? -1 : 1));
+        delete S.warten[datum];
+        sichern();
+        melden(`Das Büro hat den ${R.datumKurz(datum)} geändert. Deine letzte Änderung daran wurde nicht übernommen, bitte prüfen.`);
+        continue;
+      }
       // Was während der Übertragung dazukam, bleibt für die nächste Runde stehen.
       const rest = (S.warten[datum] ?? []).slice(anzahl);
       const aktuell = tagVon(datum);
@@ -155,6 +129,7 @@ async function abgleichen() {
     return;
   }
   S.anmeldung.person = antwort.person;
+  if (antwort.listen) S.listen = antwort.listen;
   for (const tag of antwort.tage) {
     if (S.warten[tag.datum]) continue;
     const lokal = tagVon(tag.datum);
@@ -254,6 +229,8 @@ function aendern(datum, aenderung, ereignis) {
   const alt = tagVon(datum);
   const neu = aenderung(alt);
   if (!neu) return;
+  // Auf welcher im Büro bekannten Fassung die Änderung aufbaut. So fällt auf, wenn das Büro dazwischen war.
+  neu.basis = S.warten[datum] ? alt?.basis ?? 0 : alt?.version ?? 0;
   neu.version = Math.max(Date.now(), (alt?.version ?? 0) + 1);
   neu.imBuero = null;
   S.tage = [...S.tage.filter((t) => t.datum !== datum), neu].sort((a, b) => (a.datum < b.datum ? -1 : 1));
@@ -388,15 +365,14 @@ function vorschlaege() {
     });
   };
   return {
-    kunde: mischen(zuletzt.map((e) => e.kunde), firma.kunden),
-    taetigkeit: mischen(zuletzt.map((e) => e.taetigkeit), firma.taetigkeiten),
+    kunde: mischen(zuletzt.map((e) => e.kunde), [...(S.listen?.kunden ?? []), ...firma.kunden]),
+    taetigkeit: mischen(zuletzt.map((e) => e.taetigkeit), [...(S.listen?.taetigkeiten ?? []), ...firma.taetigkeiten]),
   };
 }
 
 // ---------------------------------------------------------------- Anzeige
 
 const $ = (sel) => document.querySelector(sel);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 function melden(text) {
   L.meldung = text;
@@ -575,11 +551,9 @@ function tagAnsichtHtml(tag, jetzt) {
 /** Aufbau wie der Papier-Stundenzettel: Tage, Stunden je Kunde, Tages- und Wochensumme. */
 function wocheHtml(jetzt) {
   const h = heute();
-  const [j, m, t] = h.split('-').map(Number);
-  const wochentag = (new Date(j, m - 1, t).getDay() + 6) % 7; // Montag = 0
-  const montag = R.tagePlus(h, -wochentag + 7 * L.wochenVersatz);
+  const montag = R.tagePlus(R.montagVon(h), 7 * L.wochenVersatz);
   const tage = [0, 1, 2, 3, 4, 5, 6].map((n) => R.tagePlus(montag, n));
-  const kw = kalenderwoche(montag);
+  const kw = R.kalenderwoche(montag);
   let summe = 0;
   const karten = tage.map((datum, i) => {
     const tag = tagVon(datum);
@@ -608,34 +582,16 @@ function wocheHtml(jetzt) {
     <div class="kopfzeile summe"><b>Wochenstunden</b><b>${R.dezimal(summe)} Std.</b></div>`;
 }
 
-function kalenderwoche(datum) {
-  const [j, m, t] = datum.split('-').map(Number);
-  const d = new Date(Date.UTC(j, m - 1, t));
-  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
-  const jahresbeginn = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  return Math.ceil(((d - jahresbeginn) / 864e5 + 1) / 7);
-}
-
 /** Live-Ansicht: Wer ist heute eingestempelt? */
 function bueroHtml(jetzt) {
   const live = L.live;
   if (!live) {
-    return `<h2>Heute im Einsatz</h2><p class="leise">${L.liveFehler ? esc(L.liveFehler) : 'Wird geladen …'}</p>`;
+    return `<h2>Heute im Einsatz</h2><p class="leise">${L.liveFehler ? esc(L.liveFehler) : 'Wird geladen …'}</p>
+      <a class="gross ton knopflink" href="buero.html">Büro-Seite öffnen: Stunden, Korrekturen, Mitarbeiter</a>`;
   }
   const leute = live.leute.map((p) => {
-    const t = p.tag;
-    let status;
-    let art;
-    if (!t) [status, art] = ['Heute noch nicht eingestempelt', 'aus'];
-    else if (!R.istOffen(t)) [status, art] = [`Feierabend um ${R.hm(t.ende)} Uhr`, 'fertig'];
-    else if (t.datum !== live.heute) [status, art] = [`Tag vom ${R.datumKurz(t.datum)} nicht abgeschlossen`, 'problem'];
-    else {
-      const l = R.laufend(t);
-      if (l?.art === 'pause') [status, art] = [`Pause seit ${R.hm(l.beginn)} Uhr`, 'pause'];
-      else if (l) [status, art] = [`${l.kunde}${l.taetigkeit ? ` (${l.taetigkeit})` : ''} seit ${R.hm(l.beginn)} Uhr`, 'arbeitet'];
-      else [status, art] = [`Eingestempelt seit ${R.hm(t.beginn)} Uhr, kein Auftrag`, 'arbeitet'];
-    }
-    return { p, t, status, art };
+    const { art, text: status } = R.liveStatus(p.tag, live.heute);
+    return { p, t: p.tag, status, art };
   });
   const reihenfolge = { problem: 0, arbeitet: 1, pause: 2, fertig: 3, aus: 4 };
   leute.sort((a, b) => reihenfolge[a.art] - reihenfolge[b.art] || a.p.name.localeCompare(b.p.name, 'de'));
@@ -651,7 +607,8 @@ function bueroHtml(jetzt) {
           ${t ? `<small class="leise">Beginn ${R.hm(t.beginn)} Uhr · zuletzt gemeldet ${p.empfangen ? R.hm(p.empfangen) : '–'} Uhr</small>` : ''}</span>
         <span class="std">${t ? `${R.dezimal(R.arbeitszeit(t, t.ende ?? Math.max(jetzt, p.empfangen ?? 0)))} Std.` : ''}</span>
       </div>`).join('')}</div>
-    <p class="leise klein">Die Zeiten zählen bis jetzt weiter. Neue Stempel erscheinen, sobald das Handy des Mitarbeiters Netz hat.</p>`;
+    <p class="leise klein">Die Zeiten zählen bis jetzt weiter. Neue Stempel erscheinen, sobald das Handy des Mitarbeiters Netz hat.</p>
+    <a class="gross ton knopflink" href="buero.html">Büro-Seite öffnen: Stunden, Korrekturen, Mitarbeiter</a>`;
 }
 
 function kontoHtml() {
