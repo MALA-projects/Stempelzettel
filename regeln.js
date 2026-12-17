@@ -1,0 +1,276 @@
+// Datenmodell, Summen, Prüfregeln und Stundenzettel. Ohne Oberfläche, damit es sich testen lässt.
+// Übernommen aus der Android-App (domain/ und export/ReportBuilder.kt).
+//
+// Ein Tag:     { datum: 'JJJJ-MM-TT', beginn, ende|null, bemerkung, ort|null, korrigiert, nachgetragen,
+//                eintraege: [...], version, imBuero|null }
+// Ein Eintrag: { id, art: 'auftrag'|'pause', kunde, taetigkeit, beginn, ende|null, korrigiert, nachgetragen }
+// Zeiten sind Millisekunden seit 1970, wie Date.now().
+
+/** Längere Tage gelten als "vergessen auszustempeln" bzw. Tippfehler. */
+export const MAX_TAG = 16 * 3600 * 1000;
+const MINUTE = 60 * 1000;
+
+/** Gestempelt wird minutengenau, damit Ende - Beginn im Büro exakt die Stunden ergibt. */
+export const stempel = (ms) => Math.floor(ms / MINUTE) * MINUTE;
+
+const dauer = (von, bis) => Math.max(0, bis - von);
+export const eintragDauer = (e, jetzt) => dauer(e.beginn, e.ende ?? jetzt);
+
+export const istOffen = (tag) => tag.ende == null;
+export const laufend = (tag) => [...tag.eintraege].reverse().find((e) => e.ende == null) ?? null;
+
+const summe = (tag, art, jetzt) =>
+  tag.eintraege.filter((e) => e.art === art).reduce((s, e) => s + eintragDauer(e, jetzt), 0);
+
+export const pausenzeit = (tag, jetzt) => summe(tag, 'pause', jetzt);
+export const auftragszeit = (tag, jetzt) => summe(tag, 'auftrag', jetzt);
+
+/** Arbeitszeit ohne Pausen. */
+export const arbeitszeit = (tag, jetzt) => dauer(tag.beginn, tag.ende ?? jetzt) - pausenzeit(tag, jetzt);
+
+/** Arbeitszeit, die keinem Kunden zugeordnet ist (Fahrt, Lager, Büro ...). */
+export const ohneAuftrag = (tag, jetzt) => arbeitszeit(tag, jetzt) - auftragszeit(tag, jetzt);
+
+/** Stunden je Kunde, wie auf dem Papier-Stundenzettel: [[kunde, ms], ...] */
+export function jeKunde(tag, jetzt) {
+  const summen = new Map();
+  for (const e of tag.eintraege) {
+    if (e.art !== 'auftrag') continue;
+    summen.set(e.kunde, (summen.get(e.kunde) ?? 0) + eintragDauer(e, jetzt));
+  }
+  return [...summen];
+}
+
+/** Beendet, was gerade läuft. */
+export function laufendesBeenden(tag, bei, vonHand = false) {
+  return {
+    ...tag,
+    eintraege: tag.eintraege.map((e) =>
+      e.ende == null ? { ...e, ende: Math.max(bei, e.beginn), korrigiert: e.korrigiert || vonHand } : e),
+  };
+}
+
+export const vergessen = (tag, jetzt) => istOffen(tag) && jetzt - tag.beginn > MAX_TAG;
+
+function letzterStempel(tag) {
+  return Math.max(tag.beginn, ...tag.eintraege.flatMap((e) => (e.ende == null ? [e.beginn] : [e.beginn, e.ende])));
+}
+
+/** Vorschlag für das Tagesende: jetzt, bei vergessenen Tagen der letzte bekannte Stempel. */
+export const vorschlagEnde = (tag, jetzt) =>
+  vergessen(tag, jetzt) ? letzterStempel(tag) : Math.max(stempel(jetzt), letzterStempel(tag));
+
+// ---- Datum und Uhrzeit (Ortszeit des Geräts) ----
+
+const zwei = (n) => String(n).padStart(2, '0');
+
+export function datumVon(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${zwei(d.getMonth() + 1)}-${zwei(d.getDate())}`;
+}
+
+export function hm(ms) {
+  const d = new Date(ms);
+  return `${zwei(d.getHours())}:${zwei(d.getMinutes())}`;
+}
+
+/** 'JJJJ-MM-TT' + 'HH:MM' als Zeitpunkt; [plusTage] für "nach Mitternacht". */
+export function zeitpunkt(datum, uhrzeit, plusTage = 0) {
+  const [j, m, t] = datum.split('-').map(Number);
+  const [h, mi] = uhrzeit.split(':').map(Number);
+  return new Date(j, m - 1, t + plusTage, h, mi).getTime();
+}
+
+export function tagePlus(datum, n) {
+  const [j, m, t] = datum.split('-').map(Number);
+  return datumVon(new Date(j, m - 1, t + n, 12).getTime());
+}
+
+/** Uhrzeit innerhalb des Arbeitstages; eine Zeit vor Arbeitsbeginn bedeutet "nach Mitternacht". */
+export function aufloesen(tag, uhrzeit) {
+  const gleicherTag = zeitpunkt(tag.datum, uhrzeit);
+  return gleicherTag < tag.beginn ? zeitpunkt(tag.datum, uhrzeit, 1) : gleicherTag;
+}
+
+// ---- Prüfungen: liefern null oder einen Fehlertext ----
+
+export function pruefeTag(tag, jetzt) {
+  const ersterEintrag = tag.eintraege.length ? Math.min(...tag.eintraege.map((e) => e.beginn)) : null;
+  if (tag.beginn > jetzt) return 'Der Arbeitsbeginn liegt in der Zukunft.';
+  if (ersterEintrag != null && tag.beginn > ersterEintrag) return `Der erste Eintrag beginnt schon um ${hm(ersterEintrag)}.`;
+  if (tag.ende == null) return null;
+  if (tag.ende - tag.beginn > MAX_TAG) return `Der Arbeitstag wäre länger als ${MAX_TAG / 3600000} Stunden.`;
+  if (tag.ende > jetzt) return 'Das Arbeitsende liegt in der Zukunft.';
+  if (tag.ende < letzterStempel(tag)) return `Der letzte Eintrag geht bis ${hm(letzterStempel(tag))}.`;
+  return null;
+}
+
+/** Prüft einen nachgetragenen Arbeitsbeginn gegen die übrigen Tage. */
+export function pruefeNeuenTag(tag, andere, jetzt) {
+  if (andere.some((t) => t.datum === tag.datum)) return 'Für diesen Tag gibt es schon einen Stundenzettel.';
+  if (andere.some((t) => t.beginn <= tag.beginn && tag.beginn < (t.ende ?? Infinity))) {
+    return 'Zu dieser Zeit lief noch der vorige Arbeitstag.';
+  }
+  return pruefeTag(tag, jetzt);
+}
+
+export function pruefeEintrag(tag, eintrag, jetzt) {
+  const grenze = tag.ende ?? Math.min(jetzt, tag.beginn + MAX_TAG);
+  const ende = eintrag.ende;
+  const kollision = tag.eintraege.filter((e) => e.id !== eintrag.id).find((e) =>
+    eintrag.beginn < (e.ende ?? Infinity) && e.beginn < (ende ?? Infinity));
+  if (eintrag.art === 'auftrag' && !eintrag.kunde.trim()) return 'Bitte einen Kunden angeben.';
+  if (eintrag.beginn < tag.beginn || eintrag.beginn > grenze || (ende != null && ende > grenze)) {
+    return `Die Zeiten müssen zwischen ${hm(tag.beginn)} und ${hm(grenze)} liegen.`;
+  }
+  if (ende != null && ende < eintrag.beginn) return 'Das Ende liegt vor dem Beginn.';
+  if (kollision) return `Überschneidet sich mit „${kollision.kunde || 'Pause'}“ ab ${hm(kollision.beginn)}.`;
+  return null;
+}
+
+// ---- Anzeige ----
+
+/** Laufende Zeiten als Uhr: 5:30 */
+export function uhr(ms) {
+  const min = Math.floor(ms / MINUTE);
+  return `${Math.floor(min / 60)}:${zwei(min % 60)}`;
+}
+
+/** Abgerechnete Zeiten dezimal wie auf dem Stundenzettel. Minuten / 60, kaufmännisch gerundet. */
+export function stundenWert(ms) {
+  return Math.round((Math.floor(ms / MINUTE) * 100) / 60) / 100;
+}
+
+export const dezimal = (ms, zeichen = ',') => stundenWert(ms).toFixed(2).replace('.', zeichen);
+
+const datumsTeile = (datum) => {
+  const [j, m, t] = datum.split('-').map(Number);
+  return new Date(j, m - 1, t, 12);
+};
+export const wochentag = (datum) => datumsTeile(datum).toLocaleDateString('de-DE', { weekday: 'long' });
+export const datumLang = (datum) =>
+  datumsTeile(datum).toLocaleDateString('de-DE', { weekday: 'long', day: 'numeric', month: 'long' });
+export const datumKurz = (datum) => `${datum.slice(8, 10)}.${datum.slice(5, 7)}.`;
+export const datumDe = (datum) => `${datum.slice(8, 10)}.${datum.slice(5, 7)}.${datum.slice(0, 4)}`;
+
+// ---- Stundenzettel für das Büro ----
+
+const jaNein = (wert) => (wert ? 'ja' : 'nein');
+
+/** Freitext, der mit = + - @ beginnt, würde Excel sonst als Formel ausführen. */
+const text = (wert) => (/^\s*[=+\-@]/.test(wert ?? '') ? `'${wert}` : wert ?? '');
+
+const dateiSicher = (name) => name.trim().replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_+|_+$/g, '');
+
+/**
+ * Der abgeschlossene Tag so, wie ihn das Google-Skript erwartet: fertige CSV, Mailtext und Einzelwerte
+ * für die Sammeltabelle. Gleiches Format wie aus der Android-App.
+ */
+export function bericht(tag, person, firma) {
+  if (tag.ende == null) throw new Error('Nur abgeschlossene Tage können gemeldet werden.');
+  const ende = tag.ende;
+  const csvFirma = firma.csv;
+  const dez = csvFirma.dezimalzeichen;
+  const zahl = (wert, stellen) => wert.toFixed(stellen).replace('.', dez);
+  const ort = tag.ort;
+
+  const gemeinsam = (feld) => ({
+    datum: datumDe(tag.datum),
+    wochentag: wochentag(tag.datum),
+    mitarbeiter: text(person.name),
+    personalnummer: text(person.personalnummer),
+  })[feld];
+
+  const tagZelle = (feld) => ({
+    art: 'Arbeitstag',
+    beginn: hm(tag.beginn),
+    ende: hm(ende),
+    gesamtstunden: dezimal(arbeitszeit(tag, ende), dez),
+    breitengrad: ort ? zahl(ort.breite, 6) : '',
+    laengengrad: ort ? zahl(ort.laenge, 6) : '',
+    gps_genauigkeit: ort ? zahl(ort.genauigkeit, 0) : '',
+    nachgetragen: jaNein(tag.nachgetragen),
+    korrigiert: jaNein(tag.korrigiert),
+    bemerkung: text(tag.bemerkung),
+  })[feld] ?? gemeinsam(feld) ?? '';
+
+  const eintragZelle = (feld, e) => {
+    const auftrag = e.art === 'auftrag';
+    return ({
+      art: auftrag ? 'Auftrag' : 'Pause',
+      kunde: text(e.kunde),
+      taetigkeit: text(e.taetigkeit),
+      beginn: hm(e.beginn),
+      ende: hm(e.ende ?? ende),
+      einzelstunden: auftrag ? dezimal(eintragDauer(e, ende), dez) : '',
+      pausenstunden: auftrag ? '' : dezimal(eintragDauer(e, ende), dez),
+      nachgetragen: jaNein(e.nachgetragen),
+      korrigiert: jaNein(e.korrigiert),
+    })[feld] ?? gemeinsam(feld) ?? '';
+  };
+
+  const trenner = csvFirma.trennzeichen;
+  const zitieren = (wert) =>
+    wert.includes(trenner) || /["\r\n]/.test(wert) ? `"${wert.replace(/"/g, '""')}"` : wert;
+  const spalten = csvFirma.spalten;
+  const tabelle = [
+    spalten.map((s) => s.titel),
+    spalten.map((s) => tagZelle(s.feld)),
+    ...tag.eintraege.map((e) => spalten.map((s) => eintragZelle(s.feld, e))),
+  ];
+  // BOM und CRLF, damit Excel Umlaute und Zeilen beim Doppelklick richtig liest.
+  const csv = '﻿' + tabelle.map((zeile) => zeile.map(zitieren).join(trenner)).join('\r\n') + '\r\n';
+
+  const zeilen = [
+    {
+      art: 'Arbeitstag', beginn: hm(tag.beginn), ende: hm(ende), gesamtstunden: stundenWert(arbeitszeit(tag, ende)),
+      nachgetragen: !!tag.nachgetragen, korrigiert: !!tag.korrigiert, bemerkung: tag.bemerkung ?? '',
+      breite: ort ? ort.breite : null, laenge: ort ? ort.laenge : null,
+    },
+    ...tag.eintraege.map((e) => {
+      const auftrag = e.art === 'auftrag';
+      return {
+        art: auftrag ? 'Auftrag' : 'Pause', kunde: e.kunde, taetigkeit: e.taetigkeit,
+        beginn: hm(e.beginn), ende: hm(e.ende ?? ende),
+        [auftrag ? 'einzelstunden' : 'pausenstunden']: stundenWert(eintragDauer(e, ende)),
+        nachgetragen: !!e.nachgetragen, korrigiert: !!e.korrigiert,
+      };
+    }),
+  ];
+
+  return {
+    datum: tag.datum,
+    mitarbeiter: person.name,
+    personalnummer: person.personalnummer,
+    // Mit Personalnummer, damit sich zwei Mitarbeiter gleichen Namens nicht überschreiben.
+    dateiname: ['Stundenzettel', tag.datum, dateiSicher(person.name), dateiSicher(person.personalnummer)]
+      .filter(Boolean).join('_') + '.csv',
+    csv,
+    betreff: firma.mailBetreff.replace('{mitarbeiter}', person.name).replace('{datum}', datumDe(tag.datum)),
+    text: mailText(tag, person, ende),
+    zeilen,
+  };
+}
+
+function mailText(tag, person, ende) {
+  const z = [
+    `Mitarbeiter: ${person.name}`,
+    `Datum: ${wochentag(tag.datum)}, ${datumDe(tag.datum)}`,
+    `Arbeitszeit: ${hm(tag.beginn)} - ${hm(ende)} Uhr`,
+    '',
+  ];
+  for (const [kunde, ms] of jeKunde(tag, ende)) z.push(`${kunde}: ${dezimal(ms)} Std.`);
+  const rest = ohneAuftrag(tag, ende);
+  if (rest > 0) z.push(`Ohne Auftrag: ${dezimal(rest)} Std.`);
+  z.push(`Gesamt: ${dezimal(arbeitszeit(tag, ende))} Std.`);
+  const pause = pausenzeit(tag, ende);
+  if (pause > 0) z.push(`Pause (nicht enthalten): ${dezimal(pause)} Std.`);
+  const spaeter = [
+    ...(tag.nachgetragen ? ['Arbeitstag'] : []),
+    ...tag.eintraege.filter((e) => e.nachgetragen)
+      .map((e) => `${e.kunde || 'Pause'} (${hm(e.beginn)} - ${hm(e.ende ?? ende)})`),
+  ];
+  if (spaeter.length) z.push(`Nachgetragen: ${spaeter.join(', ')}`);
+  if (tag.bemerkung?.trim()) z.push('', `Bemerkung: ${tag.bemerkung}`);
+  return z.join('\n') + '\n';
+}
