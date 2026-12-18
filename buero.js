@@ -189,7 +189,7 @@ function anmeldeHtml() {
       <h1>${esc(firma.firmenname || firma.appName)} · Büro</h1>
       <p class="leise">Anmelden mit Name und PIN. Nur für Mitarbeiter mit Büro-Zugang.</p>
       <label class="feld"><span>Name</span><input name="name" autocomplete="username" value="${esc(L.anmeldeName ?? '')}" required></label>
-      <label class="feld"><span>PIN</span><input name="pin" type="password" autocomplete="current-password" required></label>
+      <label class="feld"><span>PIN</span><input name="pin" type="password" inputmode="numeric" autocomplete="current-password" required></label>
       ${L.anmeldeFehler ? `<p class="fehler">${esc(L.anmeldeFehler)}</p>` : ''}
       <button class="gross fuellung">Anmelden</button>
     </form>`;
@@ -359,7 +359,7 @@ function mitarbeiterHtml() {
     <tr data-zeile="${m?.zeile ?? ''}" class="${m && !m.aktiv ? 'inaktiv' : ''}">
       <td><input name="name" value="${esc(m?.name)}" placeholder="${m ? '' : 'Neuer Mitarbeiter'}"></td>
       <td><input name="personalnummer" value="${esc(m?.personalnummer)}" size="8"></td>
-      <td class="pin"><input name="pin" value="${esc(m?.pin ?? zufallsPin())}" size="8"><button type="button" class="text" data-a="pinNeu" title="Neue PIN würfeln">neu</button></td>
+      <td class="pin"><input name="pin" value="${esc(m?.pin ?? zufallsPin())}" size="8" inputmode="numeric" maxlength="20"><button type="button" class="text" data-a="pinNeu" title="Neue PIN würfeln">neu</button></td>
       <td class="mitte"><input type="checkbox" name="buero" ${m?.buero ? 'checked' : ''}></td>
       <td class="mitte"><input type="checkbox" name="aktiv" ${!m || m.aktiv ? 'checked' : ''}></td>
       <td><button type="button" class="klein-knopf" data-a="mitarbeiterSpeichern">${m ? 'Speichern' : 'Hinzufügen'}</button></td>
@@ -371,13 +371,15 @@ function mitarbeiterHtml() {
       <tbody>${L.mitarbeiter.map(zeile).join('')}${zeile(null)}</tbody>
     </table></div>
     <ul class="leise klein hinweise">
+      <li>Neue PINs haben 6 Ziffern. Ältere 4-stellige gelten weiter, bis sie geändert werden.</li>
       <li>Die PIN dem Mitarbeiter persönlich geben. Wird sie geändert, ist er auf allen Geräten abgemeldet. So sperrt man z. B. ein verlorenes Handy aus.</li>
       <li><b>Büro</b>: sieht diese Seite und die Live-Ansicht. <b>Aktiv</b> aus: kann sich nicht mehr anmelden, seine Stunden bleiben erhalten.</li>
       <li>Den Namen nur bei Tippfehlern ändern. Frühere Tage bleiben unter dem alten Namen gespeichert.</li>
     </ul>`;
 }
 
-const zufallsPin = () => String(Math.floor(1000 + Math.random() * 9000));
+// Kryptografischer Zufall, 6 Ziffern, auch mit führender Null.
+const zufallsPin = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
 
 function listenHtml() {
   if (!L.listen) return `<p class="leise">${L.laedt ? 'Wird geladen …' : ''}</p>`;

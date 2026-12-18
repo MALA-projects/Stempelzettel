@@ -1,7 +1,7 @@
 // Hält die App für Funklöcher bereit. Mit Netz wird immer die neueste Fassung geladen,
 // ohne Netz (oder bei sehr langsamem Netz) die zuletzt gespeicherte.
 // Bei jeder Änderung an den Dateien VERSION erhöhen.
-const VERSION = 'stempelzettel-2';
+const VERSION = 'stempelzettel-3';
 const DATEIEN = [
   './', 'index.html', 'app.js', 'regeln.js', 'firma.js', 'style.css',
   'verbindung.js', 'buero.html', 'buero.js', 'buero.css',
