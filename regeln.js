@@ -299,3 +299,95 @@ export function liveStatus(tag, heute) {
   if (l) return { art: 'arbeitet', text: `${l.kunde}${l.taetigkeit ? ` (${l.taetigkeit})` : ''} seit ${hm(l.beginn)} Uhr` };
   return { art: 'arbeitet', text: `Eingestempelt seit ${hm(tag.beginn)} Uhr, kein Auftrag` };
 }
+
+// ---------------------------------------------------------------- Feiertage und Sollzeit
+
+export const BUNDESLAENDER = {
+  BW: 'Baden-Württemberg', BY: 'Bayern', BE: 'Berlin', BB: 'Brandenburg', HB: 'Bremen', HH: 'Hamburg',
+  HE: 'Hessen', MV: 'Mecklenburg-Vorpommern', NI: 'Niedersachsen', NW: 'Nordrhein-Westfalen',
+  RP: 'Rheinland-Pfalz', SL: 'Saarland', SN: 'Sachsen', ST: 'Sachsen-Anhalt', SH: 'Schleswig-Holstein', TH: 'Thüringen',
+};
+
+/** Ostersonntag nach der Gaußschen Osterformel (gregorianisch). */
+export function ostersonntag(jahr) {
+  const a = jahr % 19;
+  const b = Math.floor(jahr / 100);
+  const c = jahr % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const monat = Math.floor((h + l - 7 * m + 114) / 31);
+  const tag = ((h + l - 7 * m + 114) % 31) + 1;
+  return `${jahr}-${zwei(monat)}-${zwei(tag)}`;
+}
+
+const feiertagsCache = new Map();
+
+/**
+ * Gesetzliche Feiertage eines Jahres im Bundesland als { 'yyyy-mm-dd': 'Name' }.
+ * Nur landesweite Feiertage. Regionale (z. B. Fronleichnam in Teilen Sachsens) fehlen bewusst.
+ */
+export function feiertage(jahr, land = 'NW') {
+  const schluessel = `${jahr}|${land}`;
+  if (feiertagsCache.has(schluessel)) return feiertagsCache.get(schluessel);
+  const o = ostersonntag(jahr);
+  const f = {};
+  const fest = (mmtt, name, laender) => { if (!laender || laender.includes(land)) f[`${jahr}-${mmtt}`] = name; };
+  const ostern = (tage, name, laender) => { if (!laender || laender.includes(land)) f[tagePlus(o, tage)] = name; };
+  fest('01-01', 'Neujahr');
+  fest('01-06', 'Heilige Drei Könige', ['BW', 'BY', 'ST']);
+  if (jahr >= 2019) fest('03-08', 'Internationaler Frauentag', jahr >= 2023 ? ['BE', 'MV'] : ['BE']);
+  ostern(-2, 'Karfreitag');
+  ostern(0, 'Ostersonntag', ['BB']);
+  ostern(1, 'Ostermontag');
+  fest('05-01', 'Tag der Arbeit');
+  ostern(39, 'Christi Himmelfahrt');
+  ostern(49, 'Pfingstsonntag', ['BB']);
+  ostern(50, 'Pfingstmontag');
+  ostern(60, 'Fronleichnam', ['BW', 'BY', 'HE', 'NW', 'RP', 'SL']);
+  fest('08-15', 'Mariä Himmelfahrt', ['SL']);
+  if (jahr >= 2019) fest('09-20', 'Weltkindertag', ['TH']);
+  fest('10-03', 'Tag der Deutschen Einheit');
+  fest('10-31', 'Reformationstag', jahr === 2017 ? null : jahr >= 2018
+    ? ['BB', 'HB', 'HH', 'MV', 'NI', 'SN', 'ST', 'SH', 'TH'] : ['BB', 'MV', 'SN', 'ST', 'TH']);
+  fest('11-01', 'Allerheiligen', ['BW', 'BY', 'NW', 'RP', 'SL']);
+  if (land === 'SN') {
+    // Buß- und Bettag: der Mittwoch vor dem 23. November
+    const d = new Date(jahr, 10, 22, 12);
+    f[`${jahr}-11-${zwei(22 - ((d.getDay() - 3 + 7) % 7))}`] = 'Buß- und Bettag';
+  }
+  fest('12-25', '1. Weihnachtstag');
+  fest('12-26', '2. Weihnachtstag');
+  feiertagsCache.set(schluessel, f);
+  return f;
+}
+
+/** Name des Feiertags an [datum] oder null. */
+export const feiertag = (datum, land) => feiertage(Number(datum.slice(0, 4)), land)[datum] ?? null;
+
+/** Wochentag 1 (Montag) bis 7 (Sonntag). */
+export function wochentagNr(datum) {
+  const [j, m, t] = datum.split('-').map(Number);
+  return new Date(j, m - 1, t, 12).getDay() || 7;
+}
+
+/** Ist die Person an [datum] beschäftigt (zwischen Eintritt und Austritt)? */
+export const beschaeftigt = (person, datum) =>
+  (!person.eintritt || datum >= person.eintritt) && (!person.austritt || datum <= person.austritt);
+
+/**
+ * Sollzeit eines Tages in ms: Wochenstunden verteilt auf die Arbeitstage. 0 an freien Tagen, Feiertagen
+ * und außerhalb der Beschäftigung. null, wenn keine Wochenstunden hinterlegt sind.
+ */
+export function sollTag(person, datum, land) {
+  if (person.wochenstunden == null) return null;
+  const arbeitstage = person.arbeitstage?.length ? person.arbeitstage : [1, 2, 3, 4, 5];
+  if (!beschaeftigt(person, datum) || !arbeitstage.includes(wochentagNr(datum)) || feiertag(datum, land)) return 0;
+  return Math.round((person.wochenstunden / arbeitstage.length) * 3600e3);
+}

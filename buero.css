@@ -94,3 +94,26 @@ body.buero .meldung { bottom: 1.5rem; }
   .bkopf .wer { margin-left: 0; }
   .leiste .rechts { margin-left: 0; }
 }
+
+/* Stufe 1: Feiertage, Beschäftigungszeit, Mitarbeiter-Dialog, Einstellungen */
+.zelle.ft { color: var(--leise); font-size: .72rem; font-weight: 700; letter-spacing: .03em; }
+.zelle.aus { color: #d5d8dc; cursor: default; }
+.zelle.aus:hover { background: none; }
+.legende .zelle.ft { background: #f3f4f6; }
+.raster { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .6rem 1rem; }
+.raster .feld input { min-height: 42px; padding: .3rem .6rem; border: 1.5px solid #c4c7cc; border-radius: 8px; font: inherit; background: #fff; }
+.pinfeld { display: flex; align-items: center; gap: .4rem; }
+.pinfeld input { flex: 1; min-width: 0; }
+fieldset { border: 1px solid var(--linie); border-radius: 10px; padding: .6rem .9rem .8rem; margin: 0; display: flex; flex-direction: column; gap: .45rem; }
+legend { font-weight: 700; padding: 0 .3rem; }
+label.haken { display: flex; align-items: center; gap: .45rem; cursor: pointer; }
+label.haken input { width: 1.15rem; height: 1.15rem; accent-color: var(--primaer); }
+input:disabled + * , label.haken input:disabled { cursor: not-allowed; }
+.wochentage { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+.tabelle tr.inaktiv td { color: var(--leise); }
+.leiste .klein-knopf { white-space: nowrap; }
+section.karte h3 { margin: 0 0 .3rem; font-size: 1.05rem; }
+section.karte { display: flex; flex-direction: column; gap: .5rem; padding: 1rem; }
+.schalter.folgt, .schalter.fest { opacity: .55; }
+.schalter.folgt .marke { font-size: .75rem; }
+section.karte select { min-height: 42px; padding: 0 .5rem; border-radius: 8px; border: 1.5px solid #c4c7cc; background: #fff; font: inherit; }

@@ -16,7 +16,7 @@ if (!B.token) {
 
 const L = {
   reiter: 'stunden', art: 'woche', versatz: 0, filter: '', ansicht: 'tage',
-  daten: null, live: null, mitarbeiter: null, listen: null,
+  daten: null, live: null, mitarbeiter: null, listen: null, einstellungen: null, umstellung: null,
   laedt: false, fehler: null, meldung: null, anmeldeFehler: null, anmeldeName: null,
 };
 
@@ -30,7 +30,11 @@ function lesen() {
 const sichern = () => localStorage.setItem(SPEICHER, JSON.stringify(B));
 const $ = (sel) => document.querySelector(sel);
 const heute = () => R.datumVon(Date.now());
-const schluessel = (p) => `${p.name}|${p.personalnummer}`;
+// Woran ein Mitarbeiter hängt, vom Server vergeben: Personalnummer (vor der Umstellung Nummer und Name).
+const schluessel = (p) => p.id;
+const modul = (name) => L.einstellungen?.module?.[name] ?? true;
+const land = () => L.einstellungen?.bundesland ?? 'NW';
+const WT = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
 const neueId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 // ---------------------------------------------------------------- Verbindung
@@ -61,6 +65,7 @@ async function anmelden(name, pin) {
     senden({ aktion: 'abmelden', token: antwort.token }).catch(() => {});
   } else {
     B = { token: antwort.token, person: antwort.person };
+    L.einstellungen = antwort.einstellungen;
     sichern();
     laden();
   }
@@ -82,6 +87,25 @@ async function laden() {
   L.laedt = true;
   zeichnen();
   let antwort;
+  // Einmal zu Beginn und auf den Reitern, die es brauchen: eigene Rechte, Module, Vorschlagslisten.
+  if (!L.einstellungen || !L.listen || ['listen', 'einstellungen'].includes(L.reiter)) {
+    antwort = await rufe({ aktion: 'laden' });
+    if (antwort.ok) {
+      L.listen = antwort.listen;
+      L.einstellungen = antwort.einstellungen;
+      B.person = antwort.person;
+      sichern();
+    }
+    if (!B.token) return;
+    if (antwort.ok && !antwort.person.buero) {
+      B = {};
+      sichern();
+      L.anmeldeFehler = 'Diese Seite ist nur für Mitarbeiter mit Büro-Zugang.';
+      zeichnen(true);
+      return;
+    }
+  }
+  if (!reiterListe().some(([id]) => id === L.reiter)) L.reiter = 'stunden';
   if (L.reiter === 'live') {
     antwort = await rufe({ aktion: 'live' });
     if (antwort.ok) L.live = antwort;
@@ -89,16 +113,12 @@ async function laden() {
     const z = zeitraum();
     antwort = await rufe({ aktion: 'auswertung', von: z.von, bis: z.bis });
     if (antwort.ok) L.daten = { ...antwort, von: z.von, bis: z.bis };
-    if (!L.listen) {
-      const l = await rufe({ aktion: 'laden' });
-      if (l.ok) L.listen = l.listen;
-    }
   } else if (L.reiter === 'mitarbeiter') {
     antwort = await rufe({ aktion: 'mitarbeiter' });
-    if (antwort.ok) L.mitarbeiter = antwort.mitarbeiter;
-  } else if (L.reiter === 'listen') {
-    antwort = await rufe({ aktion: 'laden' });
-    if (antwort.ok) L.listen = antwort.listen;
+    if (antwort.ok) {
+      L.mitarbeiter = antwort.mitarbeiter;
+      L.umstellung = antwort.umstellung;
+    }
   }
   L.laedt = false;
   L.fehler = antwort && !antwort.ok ? antwort.fehler : null;
@@ -161,11 +181,13 @@ function zeichnen(auchFormular = false) {
     if (auchFormular || !$('#anmelden')) app.innerHTML = anmeldeHtml();
     return;
   }
-  const reiter = [['live', 'Live'], ['stunden', 'Stunden'], ['mitarbeiter', 'Mitarbeiter'], ['listen', 'Kunden & Tätigkeiten']];
+  const reiter = reiterListe();
+  if (!reiter.some(([id]) => id === L.reiter)) L.reiter = 'stunden';
   let inhalt = '';
   if (L.reiter === 'live') inhalt = liveHtml();
   else if (L.reiter === 'stunden') inhalt = stundenHtml();
   else if (L.reiter === 'mitarbeiter') inhalt = mitarbeiterHtml();
+  else if (L.reiter === 'einstellungen') inhalt = einstellungenHtml();
   else inhalt = listenHtml();
   // Eingaben in Tabellen nicht verlieren, wenn nur die Meldung oder der Ladezustand wechselt.
   const scroll = window.scrollY;
@@ -181,6 +203,17 @@ function zeichnen(auchFormular = false) {
     </main>
     ${L.meldung ? `<div class="meldung" role="status">${esc(L.meldung)}</div>` : ''}`;
   window.scrollTo(0, scroll);
+}
+
+/** Welche Reiter es gibt, hängt von den Modulen und den eigenen Rechten ab. */
+function reiterListe() {
+  return [
+    ...(modul('live') ? [['live', 'Live']] : []),
+    ['stunden', 'Stunden'],
+    ['mitarbeiter', 'Mitarbeiter'],
+    ...(modul('auftraege') ? [['listen', 'Kunden & Tätigkeiten']] : []),
+    ...(B.person?.admin ? [['einstellungen', 'Einstellungen']] : []),
+  ];
 }
 
 function anmeldeHtml() {
@@ -233,10 +266,10 @@ function stundenHtml() {
         <option value="">Alle Mitarbeiter</option>
         ${(L.daten?.mitarbeiter ?? []).map((m) => `<option value="${esc(schluessel(m))}" ${L.filter === schluessel(m) ? 'selected' : ''}>${esc(m.name)}${m.aktiv ? '' : ' (inaktiv)'}</option>`).join('')}
       </select>
-      <div class="gruppe">
+      ${modul('auftraege') ? `<div class="gruppe">
         <button type="button" class="${L.ansicht === 'tage' ? 'gewaehlt' : ''}" data-a="ansicht" data-ansicht="tage">Tage</button>
         <button type="button" class="${L.ansicht === 'kunden' ? 'gewaehlt' : ''}" data-a="ansicht" data-ansicht="kunden">Je Kunde</button>
-      </div>
+      </div>` : ''}
       ${ladezeile()}
       <span class="rechts">
         <button type="button" class="text" data-a="exportTage">Tage als CSV</button>
@@ -244,18 +277,20 @@ function stundenHtml() {
       </span>
     </div>`;
   if (!L.daten || L.daten.von !== z.von || L.daten.bis !== z.bis) return kopf + `<p class="leise">${L.laedt ? 'Wird geladen …' : ''}</p>`;
-  if (L.ansicht === 'kunden') return kopf + kundenHtml();
+  if (L.ansicht === 'kunden' && modul('auftraege')) return kopf + kundenHtml();
   return kopf + (L.filter ? einzelHtml(z) : matrixHtml(z)) + `
     <p class="leise klein legende"><span class="zelle offen">offen</span> noch nicht abgeschlossen ·
-      <span class="mk">N</span> enthält Nachträge · <span class="mk">K</span> korrigiert ·
+      <span class="mk">N</span> enthält Nachträge · <span class="mk">K</span> korrigiert · <span class="zelle ft">FT</span> Feiertag ·
       Auf einen Tag klicken zum Ansehen und Korrigieren, auf ein leeres Feld zum Nachtragen.</p>`;
 }
 
 function zelleHtml(p, datum, tag) {
   if (!tag) {
-    return datum <= heute()
-      ? `<button type="button" class="zelle leer" data-a="tagAnlegen" data-person="${esc(schluessel(p))}" data-datum="${datum}" title="Tag nachtragen">·</button>`
-      : '<span class="zelle"></span>';
+    if (!R.beschaeftigt(p, datum)) return '<span class="zelle aus" title="Nicht beschäftigt">–</span>';
+    const ft = R.feiertag(datum, land());
+    if (datum > heute()) return `<span class="zelle ${ft ? 'ft' : ''}" title="${esc(ft ?? '')}">${ft ? 'FT' : ''}</span>`;
+    return `<button type="button" class="zelle leer ${ft ? 'ft' : ''}" data-a="tagAnlegen" data-person="${esc(schluessel(p))}" data-datum="${datum}"
+      title="${ft ? `${esc(ft)}, ` : ''}Tag nachtragen">${ft ? 'FT' : '·'}</button>`;
   }
   const nachgetragen = tag.nachgetragen || tag.eintraege.some((e) => e.nachgetragen);
   const korrigiert = tag.korrigiert || tag.eintraege.some((e) => e.korrigiert);
@@ -277,20 +312,21 @@ function matrixHtml(z) {
         summe += stunden(tag);
         spalten[i] += stunden(tag);
       }
-      return `<td class="${wochenende(d) ? 'we' : ''}">${zelleHtml(p, d, tag)}</td>`;
+      return `<td class="${frei(d) ? 'we' : ''}">${zelleHtml(p, d, tag)}</td>`;
     }).join('');
     gesamt += summe;
     return `<tr><th class="name">${esc(p.name)}${p.aktiv ? '' : ' <small>(inaktiv)</small>'}</th>${zellen}<td class="zahl summe">${R.dezimal(summe)}</td></tr>`;
   }).join('');
   return `
     <div class="tabellenrahmen"><table class="tabelle matrix">
-      <thead><tr><th class="name">Mitarbeiter</th>${tage.map((d) => `<th class="${wochenende(d) ? 'we' : ''} ${d === heute() ? 'heute' : ''}">${R.wochentag(d).slice(0, 2)}<br>${R.datumKurz(d)}</th>`).join('')}<th class="zahl">Summe</th></tr></thead>
+      <thead><tr><th class="name">Mitarbeiter</th>${tage.map((d) => `<th class="${frei(d) ? 'we' : ''} ${d === heute() ? 'heute' : ''}" title="${esc(R.feiertag(d, land()) ?? '')}">${R.wochentag(d).slice(0, 2)}<br>${R.datumKurz(d)}</th>`).join('')}<th class="zahl">Summe</th></tr></thead>
       <tbody>${zeilen || `<tr><td colspan="${tage.length + 2}" class="leise">Keine Mitarbeiter.</td></tr>`}</tbody>
-      <tfoot><tr><th class="name">Summe</th>${spalten.map((ms, i) => `<td class="zahl ${wochenende(tage[i]) ? 'we' : ''}">${ms ? R.dezimal(ms) : ''}</td>`).join('')}<td class="zahl summe">${R.dezimal(gesamt)}</td></tr></tfoot>
+      <tfoot><tr><th class="name">Summe</th>${spalten.map((ms, i) => `<td class="zahl ${frei(tage[i]) ? 'we' : ''}">${ms ? R.dezimal(ms) : ''}</td>`).join('')}<td class="zahl summe">${R.dezimal(gesamt)}</td></tr></tfoot>
     </table></div>`;
 }
 
 const wochenende = (d) => ['Samstag', 'Sonntag'].includes(R.wochentag(d));
+const frei = (d) => wochenende(d) || !!R.feiertag(d, land());
 
 /** Ein Mitarbeiter: jeder Tag als Zeile, wie ein Stundenzettel. */
 function einzelHtml(z) {
@@ -301,7 +337,9 @@ function einzelHtml(z) {
   const zeilen = tageZwischen(z.von, z.bis).map((d) => {
     const tag = tagVon(p, d);
     if (!tag) {
-      if (wochenende(d)) return '';
+      if (wochenende(d) || !R.beschaeftigt(p, d)) return '';
+      const ft = R.feiertag(d, land());
+      if (ft) return `<tr class="leise"><td>${R.wochentag(d).slice(0, 2)} ${R.datumKurz(d)}</td><td colspan="7">${esc(ft)}</td></tr>`;
       return `<tr class="leise"><td>${R.wochentag(d).slice(0, 2)} ${R.datumKurz(d)}</td><td colspan="7">${d <= heute()
         ? `<button type="button" class="text" data-a="tagAnlegen" data-person="${esc(schluessel(p))}" data-datum="${d}">Tag nachtragen</button>` : ''}</td></tr>`;
     }
@@ -355,27 +393,149 @@ function kundenHtml() {
 
 function mitarbeiterHtml() {
   if (!L.mitarbeiter) return `<p class="leise">${L.laedt ? 'Wird geladen …' : ''}</p>`;
-  const zeile = (m) => `
-    <tr data-zeile="${m?.zeile ?? ''}" class="${m && !m.aktiv ? 'inaktiv' : ''}">
-      <td><input name="name" value="${esc(m?.name)}" placeholder="${m ? '' : 'Neuer Mitarbeiter'}"></td>
-      <td><input name="personalnummer" value="${esc(m?.personalnummer)}" size="8"></td>
-      <td class="pin"><input name="pin" value="${esc(m?.pin ?? zufallsPin())}" size="8" inputmode="numeric" maxlength="20"><button type="button" class="text" data-a="pinNeu" title="Neue PIN würfeln">neu</button></td>
-      <td class="mitte"><input type="checkbox" name="buero" ${m?.buero ? 'checked' : ''}></td>
-      <td class="mitte"><input type="checkbox" name="aktiv" ${!m || m.aktiv ? 'checked' : ''}></td>
-      <td><button type="button" class="klein-knopf" data-a="mitarbeiterSpeichern">${m ? 'Speichern' : 'Hinzufügen'}</button></td>
+  const ja = (w) => (w ? '✓' : '');
+  const zeilen = [...L.mitarbeiter].sort((a, b) => (b.aktiv - a.aktiv) || a.name.localeCompare(b.name, 'de')).map((m) => {
+    const soll = m.wochenstunden != null ? m.wochenstunden / (m.arbeitstage.length || 5) : null;
+    return `
+    <tr class="klickbar ${m.aktiv ? '' : 'inaktiv'}" data-a="mitarbeiterOeffnen" data-zeile="${m.zeile}">
+      <td><b>${esc(m.name)}</b></td><td>${esc(m.personalnummer) || '<span class="fehler">fehlt</span>'}</td>
+      <td class="mitte">${ja(m.aktiv)}</td><td class="mitte">${ja(m.buero)}</td><td class="mitte">${ja(m.admin)}</td>
+      <td>${m.eintritt ? R.datumDe(m.eintritt) : ''}</td><td>${m.austritt ? R.datumDe(m.austritt) : ''}</td>
+      <td class="zahl">${m.wochenstunden != null ? R.dezimal(m.wochenstunden * 3600e3) : ''}</td>
+      <td>${m.arbeitstage.map((t) => WT[t - 1]).join(' ')}</td>
+      <td class="zahl">${soll != null ? R.dezimal(soll * 3600e3) : ''}</td>
     </tr>`;
+  }).join('');
   return `
-    <div class="leiste"><h2>Mitarbeiter</h2>${ladezeile()}</div>
-    <div class="tabellenrahmen"><table class="tabelle formular-tabelle">
-      <thead><tr><th>Name</th><th>Personalnr.</th><th>PIN</th><th class="mitte">Büro</th><th class="mitte">Aktiv</th><th></th></tr></thead>
-      <tbody>${L.mitarbeiter.map(zeile).join('')}${zeile(null)}</tbody>
+    <div class="leiste"><h2>Mitarbeiter</h2>
+      <button type="button" class="klein-knopf" data-a="mitarbeiterOeffnen" data-zeile="">+ Neuer Mitarbeiter</button>${ladezeile()}</div>
+    ${L.umstellung ? `<p class="warnung-text">Die Stunden werden noch über Name und Personalnummer zugeordnet. Sobald jeder
+      Mitarbeiter eine eigene Personalnummer hat, stellt das System von selbst auf die Personalnummer um. Danach sind
+      Namensänderungen kein Problem mehr. Noch offen: ${esc(L.umstellung)}</p>` : ''}
+    <div class="tabellenrahmen"><table class="tabelle">
+      <thead><tr><th>Name</th><th>Personalnr.</th><th class="mitte">Aktiv</th><th class="mitte">Büro</th><th class="mitte">Admin</th>
+        <th>Eintritt</th><th>Austritt</th><th class="zahl">Std./Woche</th><th>Arbeitstage</th><th class="zahl">Soll/Tag</th></tr></thead>
+      <tbody>${zeilen}</tbody>
     </table></div>
     <ul class="leise klein hinweise">
-      <li>Neue PINs haben 6 Ziffern. Ältere 4-stellige gelten weiter, bis sie geändert werden.</li>
-      <li>Die PIN dem Mitarbeiter persönlich geben. Wird sie geändert, ist er auf allen Geräten abgemeldet. So sperrt man z. B. ein verlorenes Handy aus.</li>
-      <li><b>Büro</b>: sieht diese Seite und die Live-Ansicht. <b>Aktiv</b> aus: kann sich nicht mehr anmelden, seine Stunden bleiben erhalten.</li>
-      <li>Den Namen nur bei Tippfehlern ändern. Frühere Tage bleiben unter dem alten Namen gespeichert.</li>
+      <li>Zum Bearbeiten auf einen Mitarbeiter klicken.</li>
+      <li>Neue PINs haben 6 Ziffern. Ältere 4-stellige gelten weiter, bis sie geändert werden. Wird die PIN geändert, ist der Mitarbeiter auf allen Geräten abgemeldet, z. B. bei einem verlorenen Handy.</li>
+      <li><b>Büro</b>: sieht diese Seite. <b>Admin</b>: darf zusätzlich Module und Einstellungen ändern. <b>Aktiv</b> aus: kann sich nicht mehr anmelden, seine Stunden bleiben erhalten.</li>
+      <li>${L.umstellung ? 'Den Namen bis zur Umstellung nur bei Tippfehlern ändern.' : 'Die Stunden hängen an der Personalnummer. Namen dürfen sich ändern, z. B. nach einer Heirat.'}</li>
     </ul>`;
+}
+
+function mitarbeiterDialog(zeile) {
+  const m = L.mitarbeiter.find((x) => String(x.zeile) === String(zeile)) ?? null;
+  const ichAdmin = !!B.person?.admin;
+  const tage = m?.arbeitstage ?? [1, 2, 3, 4, 5];
+  const el = $('#dialog');
+  el.innerHTML = `
+    <form class="formular breit-dialog">
+      <h2>${m ? esc(m.name) : 'Neuer Mitarbeiter'}</h2>
+      <div class="raster">
+        <label class="feld"><span>Name</span><input name="name" value="${esc(m?.name)}" autocomplete="off"></label>
+        <label class="feld"><span>Personalnummer</span><input name="personalnummer" value="${esc(m?.personalnummer)}" autocomplete="off"></label>
+        <label class="feld"><span>PIN</span><div class="pinfeld"><input name="pin" value="${esc(m?.pin ?? zufallsPin())}" inputmode="numeric" maxlength="20" autocomplete="off">
+          <button type="button" class="text" data-a="pinNeu" title="Neue PIN würfeln">neu</button></div></label>
+      </div>
+      <fieldset><legend>Zugang</legend>
+        <label class="haken"><input type="checkbox" name="aktiv" ${!m || m.aktiv ? 'checked' : ''}> Aktiv, kann sich anmelden</label>
+        <label class="haken"><input type="checkbox" name="buero" ${m?.buero ? 'checked' : ''}> Büro: sieht die Büro-Seite</label>
+        <label class="haken"><input type="checkbox" name="admin" ${m?.admin ? 'checked' : ''} ${ichAdmin ? '' : 'disabled'}> Admin: darf Module und Einstellungen ändern
+          ${ichAdmin ? '' : '<small class="leise">(vergibt nur ein Admin)</small>'}</label>
+      </fieldset>
+      <fieldset><legend>Arbeitszeit laut Vertrag</legend>
+        <div class="raster">
+          <label class="feld"><span>Eintritt</span><input type="date" name="eintritt" value="${esc(m?.eintritt)}"></label>
+          <label class="feld"><span>Austritt</span><input type="date" name="austritt" value="${esc(m?.austritt)}"></label>
+          <label class="feld"><span>Stunden pro Woche</span><input type="number" name="wochenstunden" min="0" max="80" step="0.25" value="${m?.wochenstunden ?? ''}"></label>
+        </div>
+        <div class="wochentage">${WT.map((n, i) => `<label class="haken"><input type="checkbox" name="tag${i + 1}" ${tage.includes(i + 1) ? 'checked' : ''}> ${n}</label>`).join('')}</div>
+        <p class="leise klein soll"></p>
+      </fieldset>
+      <p class="fehler dialogfehler" role="alert"></p>
+      <div class="knoepfe">
+        <button type="button" class="text" data-a="dialogZu">Abbrechen</button>
+        <button type="submit" class="fuellung ok">${m ? 'Speichern' : 'Hinzufügen'}</button>
+      </div>
+    </form>`;
+  const f = el.querySelector('form');
+  const werte = () => ({
+    zeile: m?.zeile ?? null,
+    name: f.elements.name.value, personalnummer: f.elements.personalnummer.value, pin: f.elements.pin.value,
+    aktiv: f.elements.aktiv.checked, buero: f.elements.buero.checked, admin: f.elements.admin.checked,
+    eintritt: f.elements.eintritt.value, austritt: f.elements.austritt.value, wochenstunden: f.elements.wochenstunden.value,
+    arbeitstage: WT.map((_, i) => i + 1).filter((t) => f.elements[`tag${t}`].checked),
+  });
+  function pruefen() {
+    const w = werte();
+    const std = w.wochenstunden === '' ? null : Number(w.wochenstunden);
+    el.querySelector('.soll').textContent = std == null ? 'Ohne Wochenstunden wird keine Sollzeit gerechnet.'
+      : w.arbeitstage.length ? `Sollzeit pro Arbeitstag: ${R.dezimal((std / w.arbeitstage.length) * 3600e3)} Std. Feiertage zählen nicht als Arbeitstag.`
+        : 'Bitte mindestens einen Arbeitstag wählen.';
+  }
+  async function speichern(nummerAendern = false) {
+    const knopf = el.querySelector('.ok');
+    knopf.disabled = true;
+    const antwort = await rufe({ aktion: 'mitarbeiterSpeichern', ...werte(), nummerAendern });
+    knopf.disabled = false;
+    if (antwort.frage) {
+      if (confirm(antwort.frage)) speichern(true);
+      return;
+    }
+    if (!antwort.ok) {
+      el.querySelector('.dialogfehler').textContent = antwort.fehler;
+      return;
+    }
+    L.mitarbeiter = antwort.mitarbeiter;
+    L.umstellung = antwort.umstellung;
+    L.daten = null; // Namen und Zeiträume haben sich evtl. geändert
+    el.close();
+    melden(`${werte().name.trim()} gespeichert.`);
+  }
+  el.dialogLogik = { pruefen, speichern: () => speichern(false) };
+  el.showModal();
+  pruefen();
+}
+
+function feiertagsListe(bundesland) {
+  const jahr = Number(heute().slice(0, 4));
+  return `Feiertage ${jahr} in ${esc(R.BUNDESLAENDER[bundesland])}:<br>`
+    + Object.entries(R.feiertage(jahr, bundesland)).sort().map(([d, n]) => `${R.datumKurz(d)} ${esc(n)}`).join('<br>');
+}
+
+function einstellungenHtml() {
+  const e = L.einstellungen;
+  if (!e) return `<p class="leise">${L.laedt ? 'Wird geladen …' : ''}</p>`;
+  const schalter = (id, titel, text) => `
+    <label class="schalter"><span><b>${titel}</b><small>${text}</small></span>
+      <input type="checkbox" name="modul_${id}" ${e.module[id] ? 'checked' : ''}></label>`;
+  const folgt = (titel, text) => `
+    <div class="schalter folgt"><span><b>${titel}</b><small>${text}</small></span><span class="marke">folgt</span></div>`;
+  return `
+    <div class="leiste"><h2>Einstellungen</h2>${ladezeile()}</div>
+    <p class="leise">Diesen Reiter sehen nur Admins. Abgeschaltete Module verschwinden aus der App und der Büro-Seite.
+      Bereits gespeicherte Daten bleiben erhalten und sind beim Wiedereinschalten wieder da.</p>
+    <div class="zwei">
+      <section class="karte block"><h3>Module</h3>
+        <div class="schalter fest"><span><b>Grundfunktion</b><small>Arbeitsbeginn, Pause, Feierabend, Korrekturen. Immer an.</small></span></div>
+        ${schalter('auftraege', 'Aufträge', 'Kunde und Tätigkeit je Auftrag. Aus: nur Arbeitsbeginn, Pause und Feierabend.')}
+        ${schalter('standort', 'Standort', 'Mitarbeiter können beim Arbeitsbeginn freiwillig den Standort mitspeichern.')}
+        ${schalter('live', 'Live-Ansicht', 'Das Büro sieht, wer gerade arbeitet und bei welchem Kunden.')}
+        ${folgt('Arbeitszeitkonto', 'Sollzeit, Überstunden, Rundung, Abgeltung, Auszahlung')}
+        ${folgt('Urlaub und Abwesenheiten', 'Urlaubsanspruch, Urlaubskonto, krank, Verfall')}
+        ${folgt('Urlaubsplaner', 'Urlaub im Voraus eintragen')}
+        ${folgt('Lohnexport', 'DATEV, Lexware oder frei, Excel und PDF')}
+        ${folgt('Leistungsnachweis', 'Fotos und Kundenunterschrift je Auftrag')}
+      </section>
+      <section class="karte block"><h3>Firma</h3>
+        <label class="feld"><span>Bundesland, für die Feiertage</span>
+          <select name="bundesland">${Object.entries(R.BUNDESLAENDER).map(([k, n]) => `<option value="${k}" ${k === e.bundesland ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+        <p class="leise klein" id="ftliste">${feiertagsListe(e.bundesland)}</p>
+      </section>
+    </div>
+    <button type="button" class="gross fuellung schmal" data-a="einstellungenSpeichern">Speichern</button>`;
 }
 
 // Kryptografischer Zufall, 6 Ziffern, auch mit führender Null.
@@ -398,7 +558,7 @@ function listenHtml() {
 function tagDialog(personSchluessel, datum, neu) {
   const p = L.daten.mitarbeiter.find((m) => schluessel(m) === personSchluessel)
     ?? L.daten.tage.find((t) => schluessel(t) === personSchluessel);
-  const person = { name: p.name, personalnummer: p.personalnummer };
+  const person = { id: p.id, name: p.name, personalnummer: p.personalnummer };
   const original = neu
     ? { datum, beginn: R.zeitpunkt(datum, '07:00'), ende: R.zeitpunkt(datum, '16:00'), bemerkung: '', ort: null, korrigiert: false, nachgetragen: true, eintraege: [] }
     : structuredClone(tagVon(p, datum));
@@ -576,7 +736,8 @@ function exportDaten() {
 }
 
 const dez = (ms) => R.dezimal(ms, firma.csv.dezimalzeichen);
-const dateiname = (art) => `${art}_${L.daten.von}_bis_${L.daten.bis}${L.filter ? `_${L.filter.split('|')[0].replace(/[^\p{L}\p{N}]+/gu, '_')}` : ''}.csv`;
+const dateiname = (art) => `${art}_${L.daten.von}_bis_${L.daten.bis}${L.filter
+  ? `_${(leuteImZeitraum()[0]?.name ?? '').replace(/[^\p{L}\p{N}]+/gu, '_')}` : ''}.csv`;
 
 function exportTage() {
   const zeilen = [['Datum', 'Wochentag', 'Mitarbeiter', 'Personalnummer', 'Status', 'Beginn', 'Ende', 'Pausenstunden', 'Arbeitsstunden', 'Nachgetragen', 'Korrigiert', 'Bemerkung']];
@@ -645,17 +806,18 @@ const aktionen = {
   exportTage,
   exportEinzeln,
   pinNeu: (_, knopf) => {
-    knopf.closest('td').querySelector('input').value = zufallsPin();
+    knopf.parentElement.querySelector('input[name="pin"]').value = zufallsPin();
   },
-  mitarbeiterSpeichern: async (_, knopf) => {
-    const z = knopf.closest('tr');
-    const wert = (n) => z.querySelector(`[name="${n}"]`);
+  mitarbeiterOeffnen: (d) => mitarbeiterDialog(d.zeile),
+  einstellungenSpeichern: async (_, knopf) => {
+    const feld = (n) => document.querySelector(`[name="${n}"]`);
     knopf.disabled = true;
     const antwort = await rufe({
-      aktion: 'mitarbeiterSpeichern',
-      zeile: z.dataset.zeile ? Number(z.dataset.zeile) : null,
-      name: wert('name').value, personalnummer: wert('personalnummer').value, pin: wert('pin').value,
-      buero: wert('buero').checked, aktiv: wert('aktiv').checked,
+      aktion: 'einstellungenSpeichern',
+      einstellungen: {
+        module: { auftraege: feld('modul_auftraege').checked, standort: feld('modul_standort').checked, live: feld('modul_live').checked },
+        bundesland: feld('bundesland').value,
+      },
     });
     knopf.disabled = false;
     if (!antwort.ok) {
@@ -664,9 +826,8 @@ const aktionen = {
       return;
     }
     L.fehler = null;
-    L.mitarbeiter = antwort.mitarbeiter;
-    L.daten = null; // Namen haben sich evtl. geändert
-    melden(`${wert('name').value.trim()} gespeichert.`);
+    L.einstellungen = antwort.einstellungen;
+    melden('Gespeichert. Die Handys übernehmen die Einstellungen beim nächsten Öffnen der App.');
   },
   listenSpeichern: async (_, knopf) => {
     const zeilen = (n) => $(`textarea[name="${n}"]`).value.split('\n').map((x) => x.trim()).filter(Boolean);
@@ -693,6 +854,8 @@ document.addEventListener('click', (ereignis) => {
 });
 
 document.addEventListener('change', (ereignis) => {
+  // Vorschau der Feiertage, gespeichert wird erst mit dem Knopf
+  if (ereignis.target.name === 'bundesland') $('#ftliste').innerHTML = feiertagsListe(ereignis.target.value);
   if (ereignis.target.dataset.a === 'filter') {
     L.filter = ereignis.target.value;
     zeichnen();

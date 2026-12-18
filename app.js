@@ -17,6 +17,8 @@ const SPEICHER = 'stempelzettel.v1';
  *  gps:       Standort beim Arbeitsbeginn mitspeichern
  */
 let S = Object.assign({ anmeldung: null, besitzer: null, tage: [], warten: {}, gps: true }, lesen());
+/** Module, die der Admin im Büro an- und abschaltet. Bis zur ersten Antwort des Servers gilt firma.js. */
+const modul = (name) => S.einstellungen?.module?.[name] ?? (name === 'standort' ? firma.gpsAnbieten : true);
 
 /** Nur für diese Sitzung. */
 const L = {
@@ -130,6 +132,7 @@ async function abgleichen() {
   }
   S.anmeldung.person = antwort.person;
   if (antwort.listen) S.listen = antwort.listen;
+  if (antwort.einstellungen) S.einstellungen = antwort.einstellungen;
   for (const tag of antwort.tage) {
     if (S.warten[tag.datum]) continue;
     const lokal = tagVon(tag.datum);
@@ -171,6 +174,7 @@ async function anmelden(name, pin) {
       S.warten = {};
     }
     S.anmeldung = { token: antwort.token, person: antwort.person };
+    if (antwort.einstellungen) S.einstellungen = antwort.einstellungen;
     S.besitzer = neu;
     sichern();
     L.ansicht = 'heute';
@@ -200,7 +204,7 @@ async function abmelden() {
 }
 
 async function liveLaden() {
-  if (L.liveLaedt || !S.anmeldung?.token) return;
+  if (L.liveLaedt || !S.anmeldung?.token || !modul('live')) return;
   L.liveLaedt = true;
   zeichnen();
   try {
@@ -247,7 +251,7 @@ function tagBeginnen() {
   const datum = heute();
   if (S.tage.some((t) => R.istOffen(t) || t.datum === datum)) return;
   aendern(datum, () => leererTag(datum, jetztGestempelt(), false), 'Arbeit begonnen');
-  if (firma.gpsAnbieten && S.gps) standortErgaenzen(datum);
+  if (modul('standort') && S.gps) standortErgaenzen(datum);
 }
 
 const leererTag = (datum, beginn, nachgetragen) => ({
@@ -453,7 +457,7 @@ function heuteHtml(tag, jetzt) {
       <div class="block"><h2>Hallo ${esc(person.name)}</h2><p class="leise">${esc(R.datumLang(heute()))}</p></div>
       ${knopf('Arbeit beginnen', 'beginnen')}
       ${knopf('Arbeitsbeginn nachtragen', 'beginnNachtragen', 'ton', `data-datum="${heute()}"`)}
-      ${firma.gpsAnbieten ? `
+      ${modul('standort') ? `
         <label class="schalter">
           <span><b>Standort mitspeichern</b><small>Einmalig beim Arbeitsbeginn, freiwillig</small></span>
           <input type="checkbox" data-a="gps" ${S.gps ? 'checked' : ''}>
@@ -466,7 +470,7 @@ function heuteHtml(tag, jetzt) {
         ? `<div class="karte warnung">${esc(R.datumLang(tag.datum))} ist noch offen. Trage fehlende Aufträge nach und schließe den Tag dann mit dem richtigen Arbeitsende ab.</div>`
         : uhrHtml(tag, jetzt) + aktionenHtml(tag)}
       ${eintraegeHtml(tag, jetzt)}
-      ${firma.gpsAnbieten && S.gps && (L.ortung || tag.ort)
+      ${modul('standort') && S.gps && (L.ortung || tag.ort)
         ? `<p class="leise klein">${L.ortung ? 'Standort wird ermittelt …' : 'Standort beim Arbeitsbeginn gespeichert'}</p>` : ''}`;
   }
   return `
@@ -479,7 +483,7 @@ function uhrHtml(tag, jetzt) {
   const l = R.laufend(tag);
   return `
     <div class="karte uhr">
-      <div class="titel">${l == null ? 'Kein Auftrag aktiv' : l.art === 'pause' ? 'Pause' : esc(l.kunde)}</div>
+      <div class="titel">${l == null ? (modul('auftraege') ? 'Kein Auftrag aktiv' : 'Bei der Arbeit') : l.art === 'pause' ? 'Pause' : esc(l.kunde)}</div>
       ${l ? `${l.taetigkeit ? `<div>${esc(l.taetigkeit)}</div>` : ''}
         <div class="dauer">${R.uhr(R.eintragDauer(l, jetzt))} h</div>
         <div>seit ${R.hm(l.beginn)} Uhr</div>` : ''}
@@ -491,6 +495,12 @@ function aktionenHtml(tag) {
   const l = R.laufend(tag);
   const letzterAuftrag = [...tag.eintraege].reverse().find((e) => e.art === 'auftrag');
   let html = '';
+  if (!modul('auftraege') && l?.art !== 'auftrag') {
+    // Ohne Aufträge: nur Pause und Feierabend
+    if (l?.art === 'pause') html += knopf('Pause beenden', 'stoppen');
+    else if (firma.pausenErfassen) html += knopf('Pause', 'pause');
+    return `<div class="stapel">${html}</div>`;
+  }
   if (l?.art === 'auftrag') {
     html += knopf('Auftrag stoppen', 'stoppen') + knopf('Auftrag wechseln', 'auftragWaehlen', 'ton');
   } else if (l?.art === 'pause') {
@@ -519,9 +529,10 @@ function eintraegeHtml(tag, jetzt) {
         e.art === 'pause' ? 'Pause' : e.kunde,
         [spanne(e.beginn, e.ende), e.taetigkeit, e.korrigiert ? 'korrigiert' : ''].filter(Boolean).join(', '),
         R.eintragDauer(e, jetzt), 'eintragBearbeiten', `data-id="${esc(e.id)}"`, e.nachgetragen)).join('')}
-      ${tag.eintraege.length && rest > 60000
+      ${modul('auftraege') && tag.eintraege.length && rest > 60000
         ? `<div class="zeile still"><span class="links">Ohne Auftrag</span><span class="std">${R.dezimal(rest)} Std.</span></div>` : ''}
-      <button type="button" class="text" data-a="eintragNeu" data-datum="${tag.datum}">Eintrag nachtragen</button>
+      ${modul('auftraege') || firma.pausenErfassen ? `<button type="button" class="text" data-a="eintragNeu" data-datum="${tag.datum}">${
+        modul('auftraege') ? 'Eintrag nachtragen' : 'Pause nachtragen'}</button>` : ''}
     </div>`;
 }
 
@@ -584,6 +595,10 @@ function wocheHtml(jetzt) {
 
 /** Live-Ansicht: Wer ist heute eingestempelt? */
 function bueroHtml(jetzt) {
+  if (!modul('live')) {
+    return `<h2>Büro</h2>
+      <a class="gross ton knopflink" href="buero.html">Büro-Seite öffnen: Stunden, Korrekturen, Mitarbeiter</a>`;
+  }
   const live = L.live;
   if (!live) {
     return `<h2>Heute im Einsatz</h2><p class="leise">${L.liveFehler ? esc(L.liveFehler) : 'Wird geladen …'}</p>
@@ -619,9 +634,9 @@ function kontoHtml() {
     <div class="karte block">
       <b>${esc(p.name)}</b>
       ${p.personalnummer ? `<small class="leise">Personalnummer ${esc(p.personalnummer)}</small>` : ''}
-      ${p.buero ? '<small class="leise">Mit Live-Ansicht fürs Büro</small>' : ''}
+      ${p.buero ? `<small class="leise">Mit Büro-Zugang${p.admin ? ' (Admin)' : ''}</small>` : ''}
     </div>
-    ${firma.gpsAnbieten ? `
+    ${modul('standort') ? `
       <label class="schalter">
         <span><b>Standort mitspeichern</b><small>Einmalig beim Arbeitsbeginn, freiwillig</small></span>
         <input type="checkbox" data-a="gps" ${S.gps ? 'checked' : ''}>
@@ -832,7 +847,7 @@ function eintragDialog(datum, id) {
   // Unveränderte Uhrzeiten behalten ihren genauen Zeitpunkt (wichtig bei der Zeitumstellung).
   const zeit = (input, original) => (original != null && !geaendert(input) ? original : R.aufloesen(tag, input.value || '00:00'));
   const eintrag = (f) => {
-    const art = alt?.art ?? f.elements.art?.value ?? 'auftrag';
+    const art = alt?.art ?? f.elements.art?.value ?? (modul('auftraege') ? 'auftrag' : 'pause');
     return {
       ...(alt ?? { id: neueId(), korrigiert: false, nachgetragen: true }),
       art,
@@ -843,15 +858,16 @@ function eintragDialog(datum, id) {
     };
   };
   dialogOeffnen({
-    titel: alt ? 'Eintrag korrigieren' : 'Eintrag nachtragen',
+    titel: alt ? 'Eintrag korrigieren' : modul('auftraege') ? 'Eintrag nachtragen' : 'Pause nachtragen',
     ok: 'Speichern',
     felder: () => `
-      ${!alt && firma.pausenErfassen ? `
+      ${!alt && firma.pausenErfassen && modul('auftraege') ? `
         <div class="wahl">
           <label><input type="radio" name="art" value="auftrag" checked> Auftrag</label>
           <label><input type="radio" name="art" value="pause"> Pause</label>
         </div>` : ''}
-      ${!alt || alt.art === 'auftrag' ? auftragsFelder(alt?.kunde, alt?.taetigkeit) : ''}
+      ${alt ? (alt.art === 'auftrag' ? auftragsFelder(alt.kunde, alt.taetigkeit) : '')
+        : modul('auftraege') ? auftragsFelder() : ''}
       ${zeitFeld('beginn', 'Beginn', anfang)}
       ${mitEnde ? zeitFeld('ende', 'Ende', alt?.ende ?? neuesEnde) : ''}
       ${alt ? '<button type="button" class="text gefahr" data-a="eintragLoeschen">Eintrag löschen</button>' : ''}`,
