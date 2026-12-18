@@ -3,6 +3,7 @@
 import firma from './firma.js';
 import * as R from './regeln.js';
 import { senden, Offline, esc } from './verbindung.js';
+import * as NW from './nachweis.js';
 
 // ---------------------------------------------------------------- Zustand
 
@@ -15,16 +16,20 @@ const SPEICHER = 'stempelzettel.v1';
  *  tage:      alle bekannten Tage, nach Datum sortiert
  *  warten:    { datum: [Ereignisse fürs Protokoll] }; jeder Schlüssel = Tag noch nicht übertragen
  *  gps:       Standort beim Arbeitsbeginn mitspeichern
+ *  nachweise: { 'datum|kunde': { id, status: wartet|gespeichert, ... } }; Fotos und Unterschrift in der IndexedDB
  */
-let S = Object.assign({ anmeldung: null, besitzer: null, tage: [], warten: {}, gps: true }, lesen());
+let S = Object.assign({ anmeldung: null, besitzer: null, tage: [], warten: {}, gps: true, nachweise: {} }, lesen());
 /** Module, die der Admin im Büro an- und abschaltet. Bis zur ersten Antwort des Servers gilt firma.js. */
-const modul = (name) => S.einstellungen?.module?.[name] ?? (name === 'standort' ? firma.gpsAnbieten : true);
+const modul = (name) => S.einstellungen?.module?.[name] ?? (name === 'standort' ? firma.gpsAnbieten : !['zeitkonto', 'urlaub', 'urlaubsplaner', 'lohnexport', 'nachweis'].includes(name));
+/** Pause-Knopf: Mit Arbeitszeitkonto legt das Büro je Mitarbeiter fest, ob Pausen gestempelt oder pauschal abgezogen werden. */
+const pausen = () => firma.pausenErfassen && !(modul('zeitkonto') && S.anmeldung?.person?.pauseStempeln === false);
 
 /** Nur für diese Sitzung. */
 const L = {
   ansicht: 'heute', tagDatum: null, wochenVersatz: 0,
   laeuft: false, offline: false, fehler: null,
-  live: null, liveFehler: null, liveLaedt: false,
+  verlauf: null,
+  live: null, liveFehler: null, liveLaedt: false, konto: null, kontoFehler: null, urlaub: null, urlaubFehler: null,
   ortung: false, meldung: null, dialog: null, anmeldeFehler: null, anmelden: false, anmeldeName: null,
 };
 
@@ -40,7 +45,7 @@ function sichern() {
   localStorage.setItem(SPEICHER, JSON.stringify(S));
 }
 
-const wartend = () => Object.keys(S.warten).length;
+const wartend = () => Object.keys(S.warten).length + nachweiseWartend();
 const personKennung = (p) => `${p.name}|${p.personalnummer}`;
 const tagVon = (datum) => S.tage.find((t) => t.datum === datum) ?? null;
 const heute = () => R.datumVon(Date.now());
@@ -114,6 +119,7 @@ async function uebertragen() {
     zeichnen();
   }
   if (nochmal) uebertragen();
+  else nachweiseSenden();
 }
 
 /** Holt die Tage vom Büro, z. B. nach einem Gerätewechsel. Wartende eigene Änderungen gehen vor. */
@@ -133,6 +139,13 @@ async function abgleichen() {
   S.anmeldung.person = antwort.person;
   if (antwort.listen) S.listen = antwort.listen;
   if (antwort.einstellungen) S.einstellungen = antwort.einstellungen;
+  S.urlaubHinweis = antwort.urlaubHinweis ?? null;
+  // Nachweise, die schon im Büro sind (z. B. nach einem Gerätewechsel)
+  for (const n of antwort.nachweise ?? []) {
+    const k = nachweisSchluessel(n.datum, n.kunde);
+    if (S.nachweise?.[k]?.status === 'wartet') continue;
+    S.nachweise = { ...S.nachweise, [k]: { id: n.id, status: 'gespeichert', signiert: n.signiert, unterzeichner: n.unterzeichner, fotos: n.fotos } };
+  }
   for (const tag of antwort.tage) {
     if (S.warten[tag.datum]) continue;
     const lokal = tagVon(tag.datum);
@@ -172,6 +185,7 @@ async function anmelden(name, pin) {
       }
       S.tage = [];
       S.warten = {};
+      S.nachweise = {};
     }
     S.anmeldung = { token: antwort.token, person: antwort.person };
     if (antwort.einstellungen) S.einstellungen = antwort.einstellungen;
@@ -201,6 +215,58 @@ async function abmelden() {
   }
   sichern();
   zeichnen(true);
+}
+
+/** Eigenes Stundenkonto, wenn das Büro es freigegeben hat. Gerechnet wird wie im Büro (regeln.js). */
+async function kontoLaden() {
+  if (!S.anmeldung?.token || !modul('zeitkonto') || !S.anmeldung.person?.kontoZeigen) return;
+  try {
+    const a = await senden({ aktion: 'meinKonto', token: S.anmeldung.token });
+    if (a.ok) {
+      const heute = R.datumVon(Date.now());
+      const tage = new Map(a.tage.map((t) => [t.datum, t]));
+      // Eigene Tage auf dem Handy sind aktueller als die im Büro
+      for (const t of S.tage) if (t.datum >= (a.kontobeginn || '0000')) tage.set(t.datum, t);
+      const abwesenheiten = new Map((a.abwesenheiten ?? []).map((x) => [x.datum, x.art]));
+      const k = { person: a.person, tage, abwesenheiten, land: a.bundesland, heute, kontobeginn: a.kontobeginn || null, jetzt: Date.now(), buchungen: a.buchungen };
+      const monat = R.monatVon(heute);
+      L.konto = R.kontoStand(monat, a.abschluss ? { monat: a.abschluss.monat, saldo: a.abschluss.saldo * 3600e3 } : null, k);
+      L.kontoFehler = null;
+    } else if (a.abgemeldet) {
+      abgemeldet();
+    } else {
+      L.kontoFehler = a.fehler;
+    }
+  } catch (e) {
+    if (!(e instanceof Offline)) throw e;
+    L.kontoFehler = 'Keine Verbindung.';
+  }
+  zeichnen();
+}
+
+/** Eigenes Urlaubskonto und eingetragene Abwesenheiten. Urlaub trägt nur das Büro ein. */
+async function urlaubLaden() {
+  if (!S.anmeldung?.token || !modul('urlaub')) return;
+  try {
+    const a = await senden({ aktion: 'meinUrlaub', token: S.anmeldung.token });
+    if (a.ok) {
+      const heute = R.datumVon(Date.now());
+      const ctx = {
+        person: a.person, abwesenheiten: new Map(a.abwesenheiten.map((x) => [x.datum, x.art])), buchungen: a.buchungen,
+        hinweise: a.hinweise, verfall: !!a.einstellungen.urlaub?.verfall, heute, beginnJahr: a.einstellungen.urlaub?.beginn ?? null,
+      };
+      L.urlaub = { jahr: R.urlaubJahr(Number(heute.slice(0, 4)), ctx), abwesenheiten: a.abwesenheiten };
+      L.urlaubFehler = null;
+    } else if (a.abgemeldet) {
+      abgemeldet();
+    } else {
+      L.urlaubFehler = a.fehler;
+    }
+  } catch (e) {
+    if (!(e instanceof Offline)) throw e;
+    L.urlaubFehler = 'Keine Verbindung.';
+  }
+  zeichnen();
 }
 
 async function liveLaden() {
@@ -233,6 +299,7 @@ function aendern(datum, aenderung, ereignis) {
   const alt = tagVon(datum);
   const neu = aenderung(alt);
   if (!neu) return;
+  R.erfassungStempeln(neu, Date.now(), S.anmeldung?.person?.name ?? '');
   // Auf welcher im Büro bekannten Fassung die Änderung aufbaut. So fällt auf, wenn das Büro dazwischen war.
   neu.basis = S.warten[datum] ? alt?.basis ?? 0 : alt?.version ?? 0;
   neu.version = Math.max(Date.now(), (alt?.version ?? 0) + 1);
@@ -455,6 +522,7 @@ function heuteHtml(tag, jetzt) {
   if (!tag) {
     return `
       <div class="block"><h2>Hallo ${esc(person.name)}</h2><p class="leise">${esc(R.datumLang(heute()))}</p></div>
+      ${S.urlaubHinweis && modul('urlaub') ? `<button type="button" class="karte warnung hinweisknopf" data-a="ansicht" data-ansicht="konto">Hinweis zu deinem Resturlaub aus ${S.urlaubHinweis.jahr}: bitte lesen</button>` : ''}
       ${knopf('Arbeit beginnen', 'beginnen')}
       ${knopf('Arbeitsbeginn nachtragen', 'beginnNachtragen', 'ton', `data-datum="${heute()}"`)}
       ${modul('standort') ? `
@@ -470,6 +538,7 @@ function heuteHtml(tag, jetzt) {
         ? `<div class="karte warnung">${esc(R.datumLang(tag.datum))} ist noch offen. Trage fehlende Aufträge nach und schließe den Tag dann mit dem richtigen Arbeitsende ab.</div>`
         : uhrHtml(tag, jetzt) + aktionenHtml(tag)}
       ${eintraegeHtml(tag, jetzt)}
+      ${nachweisListeHtml(tag)}
       ${modul('standort') && S.gps && (L.ortung || tag.ort)
         ? `<p class="leise klein">${L.ortung ? 'Standort wird ermittelt …' : 'Standort beim Arbeitsbeginn gespeichert'}</p>` : ''}`;
   }
@@ -498,7 +567,7 @@ function aktionenHtml(tag) {
   if (!modul('auftraege') && l?.art !== 'auftrag') {
     // Ohne Aufträge: nur Pause und Feierabend
     if (l?.art === 'pause') html += knopf('Pause beenden', 'stoppen');
-    else if (firma.pausenErfassen) html += knopf('Pause', 'pause');
+    else if (pausen()) html += knopf('Pause', 'pause');
     return `<div class="stapel">${html}</div>`;
   }
   if (l?.art === 'auftrag') {
@@ -509,7 +578,7 @@ function aktionenHtml(tag) {
   } else {
     html += knopf('Auftrag starten', 'auftragWaehlen');
   }
-  if (firma.pausenErfassen && l?.art !== 'pause') html += knopf('Pause', 'pause', 'ton');
+  if (pausen() && l?.art !== 'pause') html += knopf('Pause', 'pause', 'ton');
   return `<div class="stapel">${html}</div>`;
 }
 
@@ -523,21 +592,46 @@ function eintraegeHtml(tag, jetzt) {
   const rest = R.ohneAuftrag(tag, jetzt);
   return `
     <div class="karte liste">
-      ${zeile('Arbeitstag', spanne(tag.beginn, tag.ende) + (tag.korrigiert ? ', korrigiert' : ''),
+      ${zeile('Arbeitstag', spanne(tag.beginn, tag.ende) + (tag.korrigiert ? ', korrigiert' : '') + (tag.erfasst ? `, ${R.erfasstText(tag.erfasst)}` : ''),
         R.arbeitszeit(tag, jetzt), 'tagBearbeiten', '', tag.nachgetragen, true)}
       ${tag.eintraege.map((e) => zeile(
         e.art === 'pause' ? 'Pause' : e.kunde,
-        [spanne(e.beginn, e.ende), e.taetigkeit, e.korrigiert ? 'korrigiert' : ''].filter(Boolean).join(', '),
+        [spanne(e.beginn, e.ende), e.taetigkeit, e.korrigiert ? 'korrigiert' : '', R.erfasstText(e.erfasst)].filter(Boolean).join(', '),
         R.eintragDauer(e, jetzt), 'eintragBearbeiten', `data-id="${esc(e.id)}"`, e.nachgetragen)).join('')}
       ${modul('auftraege') && tag.eintraege.length && rest > 60000
         ? `<div class="zeile still"><span class="links">Ohne Auftrag</span><span class="std">${R.dezimal(rest)} Std.</span></div>` : ''}
-      ${modul('auftraege') || firma.pausenErfassen ? `<button type="button" class="text" data-a="eintragNeu" data-datum="${tag.datum}">${
+      ${modul('auftraege') || pausen() ? `<button type="button" class="text" data-a="eintragNeu" data-datum="${tag.datum}">${
         modul('auftraege') ? 'Eintrag nachtragen' : 'Pause nachtragen'}</button>` : ''}
     </div>`;
 }
 
+/** Änderungsverlauf eines Tages: was das Büro oder der Mitarbeiter nachträglich geändert hat. */
+function verlaufHtml(tag) {
+  if (!R.hatNachtrag(tag) && !R.hatKorrektur(tag)) return '';
+  const v = L.verlauf;
+  if (v?.datum !== tag.datum) return `<button type="button" class="text" data-a="verlaufLaden" data-datum="${tag.datum}">Änderungen ansehen</button>`;
+  if (v.fehler) return `<p class="fehler">${esc(v.fehler)}</p>`;
+  if (!v.liste) return '<p class="leise">Wird geladen …</p>';
+  return `<div class="block"><b>Änderungen</b>${v.liste.length ? v.liste.map((a) => `
+    <p class="klein">${a.zeit ? `${R.datumKurz(R.datumVon(a.zeit))} ${R.hm(a.zeit)}` : ''}, ${esc(a.wer)}: ${esc(a.text)}</p>`).join('')
+    : '<p class="leise klein">Keine gespeichert. Ältere Änderungen stehen nur im Protokoll des Büros.</p>'}</div>`;
+}
+
+async function verlaufLaden(datum) {
+  L.verlauf = { datum };
+  zeichnen();
+  try {
+    const a = await senden({ aktion: 'meinVerlauf', token: S.anmeldung.token, datum });
+    L.verlauf = a.ok ? { datum, liste: a.verlauf } : { datum, fehler: a.fehler };
+  } catch (e) {
+    if (!(e instanceof Offline)) throw e;
+    L.verlauf = { datum, fehler: 'Keine Verbindung.' };
+  }
+  zeichnen();
+}
+
 function tagInhaltHtml(tag, jetzt) {
-  let html = eintraegeHtml(tag, jetzt);
+  let html = eintraegeHtml(tag, jetzt) + nachweisListeHtml(tag) + verlaufHtml(tag);
   if (tag.bemerkung?.trim()) html += `<div class="block"><b>Bemerkung</b><p>${esc(tag.bemerkung)}</p></div>`;
   if (!R.istOffen(tag)) {
     if (tag.imBuero && !S.warten[tag.datum]) {
@@ -636,6 +730,9 @@ function kontoHtml() {
       ${p.personalnummer ? `<small class="leise">Personalnummer ${esc(p.personalnummer)}</small>` : ''}
       ${p.buero ? `<small class="leise">Mit Büro-Zugang${p.admin ? ' (Admin)' : ''}</small>` : ''}
     </div>
+    ${hinweisKarte()}
+    ${modul('urlaub') ? urlaubKarte() : ''}
+    ${modul('zeitkonto') && p.kontoZeigen ? stundenkontoHtml() : ''}
     ${modul('standort') ? `
       <label class="schalter">
         <span><b>Standort mitspeichern</b><small>Einmalig beim Arbeitsbeginn, freiwillig</small></span>
@@ -643,7 +740,9 @@ function kontoHtml() {
       </label>` : ''}
     <div class="block">
       <b>Übertragung</b>
-      <p class="${n ? 'fehler' : 'leise'}">${n ? `Noch nicht übertragen: ${n === 1 ? 'ein Tag' : `${n} Tage`}.${L.fehler ? ` ${esc(L.fehler)}` : L.offline ? ' Kein Netz.' : ''}` : 'Alles ist im Büro gespeichert.'}</p>
+      <p class="${n ? 'fehler' : 'leise'}">${n ? `Noch nicht übertragen: ${[
+        [Object.keys(S.warten).length, 'ein Tag', 'Tage'], [nachweiseWartend(), 'ein Leistungsnachweis', 'Leistungsnachweise'],
+      ].filter(([z]) => z).map(([z, eins, mehr]) => (z === 1 ? eins : `${z} ${mehr}`)).join(', ')}.${L.fehler ? ` ${esc(L.fehler)}` : L.offline ? ' Kein Netz.' : ''}` : 'Alles ist im Büro gespeichert.'}</p>
       ${n ? knopf('Jetzt übertragen', 'uebertragen') : ''}
     </div>
     <div class="block">
@@ -652,6 +751,67 @@ function kontoHtml() {
       iPhone (Safari): Teilen-Symbol › „Zum Home-Bildschirm“.</p>
     </div>
     ${knopf('Abmelden', 'abmelden', 'rahmen')}`;
+}
+
+/** Hinweis zum Verfall des Resturlaubs, vom Büro erstellt. Bestätigen heißt: gelesen. */
+function hinweisKarte() {
+  const h = S.urlaubHinweis;
+  if (!h || !modul('urlaub')) return '';
+  const tage = String(h.rest).replace('.', ',');
+  return `
+    <div class="karte warnung">
+      <b>Hinweis zu deinem Resturlaub aus ${h.jahr}</b>
+      <p>Du hast aus ${h.jahr} noch ${tage} Urlaubstage, die weder genommen noch eingeplant sind. Bitte nimm sie bis spätestens
+        31.03.${h.jahr + 1} und sprich die Termine mit dem Büro ab. Urlaub, den du bis dahin nicht nimmst, verfällt.
+        Das gilt nicht, wenn du ihn wegen Krankheit nicht nehmen konntest.</p>
+      ${knopf('Gelesen und verstanden', 'hinweisBestaetigen', 'fuellung', `data-jahr="${h.jahr}"`)}
+    </div>`;
+}
+
+function urlaubKarte() {
+  const U = L.urlaub;
+  if (!U?.jahr) return `<div class="karte block"><b>Urlaub</b><p class="leise">${esc(L.urlaubFehler ?? (U ? 'Das Urlaubskonto beginnt später.' : 'Wird geladen …'))}</p></div>`;
+  const u = U.jahr;
+  const z = (x) => String(Math.round(x * 100) / 100).replace('.', ',');
+  const zeile = (n, w, fett) => `<div class="kopfzeile ${fett ? 'fett' : ''}"><span>${esc(n)}</span><span>${w}</span></div>`;
+  const heute = R.datumVon(Date.now());
+  const kommend = Object.keys(R.ABWESENHEITEN).flatMap((art) => R.zeitraeume(U.abwesenheiten.filter((a) => a.art === art && a.datum >= heute).map((a) => a.datum))
+    .map(([von, bis]) => ({ art, von, bis }))).sort((a, b) => (a.von < b.von ? -1 : 1)).slice(0, 8);
+  return `
+    <div class="karte block">
+      <b>Urlaub ${u.jahr}</b>
+      ${zeile('Anspruch', `${z(u.anspruch)} Tage`)}
+      ${u.uebertrag ? zeile(`Rest aus ${u.jahr - 1}`, `${z(u.uebertrag)} Tage`) : ''}
+      ${u.korrektur ? zeile('Korrektur vom Büro', `${z(u.korrektur)} Tage`) : ''}
+      ${zeile('Genommen', `${u.genommen} Tage`)}
+      ${u.geplant ? zeile('Eingeplant', `${u.geplant} Tage`) : ''}
+      ${u.ausgezahlt ? zeile('Ausgezahlt', `${z(u.ausgezahlt)} Tage`) : ''}
+      ${u.verfallen ? zeile('Verfallen', `${z(u.verfallen)} Tage`) : ''}
+      ${zeile('Noch frei', `${z(u.rest)} Tage`, true)}
+      ${u.verfaelltAm ? `<small class="fehler">${z(u.verfaelltAm)} Tage aus ${u.jahr - 1} verfallen am 31.03., wenn du sie bis dahin nicht nimmst.</small>` : ''}
+      ${kommend.length ? `<small class="leise">Eingetragen: ${kommend.map((x) => `${esc(x.art)} ${x.von === x.bis ? R.datumKurz(x.von) : `${R.datumKurz(x.von)} – ${R.datumKurz(x.bis)}`}`).join(', ')}</small>` : ''}
+      <small class="leise">Urlaub trägt das Büro ein. Bitte dort absprechen.</small>
+    </div>`;
+}
+
+function stundenkontoHtml() {
+  const k = L.konto;
+  if (!k) return `<div class="karte block"><b>Stundenkonto</b><p class="leise">${esc(L.kontoFehler ?? 'Wird geladen …')}</p></div>`;
+  const zeile = (n, w, fett) => `<div class="kopfzeile ${fett ? 'fett' : ''}"><span>${esc(n)}</span><span>${w}</span></div>`;
+  const m = k.monat;
+  return `
+    <div class="karte block">
+      <b>Stundenkonto</b>
+      ${zeile('Stand Ende Vormonat', `${R.plusMinus(k.saldoVor)} Std.`)}
+      ${zeile('Soll diesen Monat bisher', `${R.dezimal(m.soll)} Std.`)}
+      ${zeile('Gearbeitet', `${R.dezimal(m.ist)} Std.`)}
+      ${m.abgegolten ? zeile('Mit Gehalt abgegolten', `−${R.dezimal(m.abgegolten)} Std.`) : ''}
+      ${m.ausgezahlt ? zeile('Ausgezahlt', `−${R.dezimal(m.ausgezahlt)} Std.`) : ''}
+      ${m.korrekturen ? zeile('Korrektur vom Büro', `${R.plusMinus(m.korrekturen)} Std.`) : ''}
+      ${zeile('Stand heute', `${R.plusMinus(k.saldo)} Std.`, true)}
+      <small class="leise">Bis gestern, heute zählt nach Feierabend. Verbindlich ist die Abrechnung des Büros.</small>
+      ${L.kontoFehler ? `<small class="fehler">${esc(L.kontoFehler)}</small>` : ''}
+    </div>`;
 }
 
 // ---------------------------------------------------------------- Dialoge
@@ -663,6 +823,7 @@ function kontoHtml() {
 function dialogOeffnen(d) {
   L.dialog = d;
   const el = $('#dialog');
+  el.className = d.klasse ?? '';
   el.innerHTML = `
     <form class="formular">
       <h2>${esc(d.titel)}</h2>
@@ -672,11 +833,12 @@ function dialogOeffnen(d) {
       <p class="fehler dialogfehler" role="alert"></p>
       ${d.hinweis ? `<p class="leise klein">${esc(d.hinweis)}</p>` : ''}
       <div class="knoepfe">
-        <button type="button" class="text" data-a="dialogZu">Abbrechen</button>
+        <button type="button" class="text" data-a="dialogZu">${esc(d.abbrechen ?? 'Abbrechen')}</button>
         <button type="submit" class="fuellung ok">${esc(d.ok)}</button>
       </div>
     </form>`;
   el.showModal();
+  d.nachOeffnen?.(el);
   dialogPruefen();
 }
 
@@ -861,7 +1023,7 @@ function eintragDialog(datum, id) {
     titel: alt ? 'Eintrag korrigieren' : modul('auftraege') ? 'Eintrag nachtragen' : 'Pause nachtragen',
     ok: 'Speichern',
     felder: () => `
-      ${!alt && firma.pausenErfassen && modul('auftraege') ? `
+      ${!alt && pausen() && modul('auftraege') ? `
         <div class="wahl">
           <label><input type="radio" name="art" value="auftrag" checked> Auftrag</label>
           <label><input type="radio" name="art" value="pause"> Pause</label>
@@ -893,6 +1055,239 @@ function eintragDialog(datum, id) {
   });
 }
 
+// ---------------------------------------------------------------- Leistungsnachweis
+
+const NACHWEIS_GRUENDE = ['Kunde nicht anwesend', 'Kunde verweigert Unterschrift', 'Sonstiges'];
+const nachweisAn = () => modul('nachweis') && modul('auftraege')
+  && !!(S.anmeldung?.person?.fotos || S.anmeldung?.person?.unterschrift);
+const nachweisSchluessel = (datum, kunde) => `${datum}|${kunde}`;
+const nachweiseWartend = () => Object.values(S.nachweise ?? {}).filter((n) => n.status === 'wartet').length;
+const nachweisKunden = (tag) => [...new Set(tag.eintraege.filter((e) => e.art === 'auftrag' && e.kunde?.trim()).map((e) => e.kunde))];
+
+function nachweisStatus(n) {
+  if (!n) return 'noch keiner';
+  if (n.status === 'wartet') return n.fehler ? `Nicht übertragen: ${n.fehler}` : 'gespeichert, wird übertragen';
+  if (n.signiert === 'Kunde') return `unterschrieben von ${n.unterzeichner}`;
+  if (n.signiert === 'Mitarbeiter') return 'vom Mitarbeiter signiert';
+  return `${n.fotos || 0} ${n.fotos === 1 ? 'Foto' : 'Fotos'}, ohne Unterschrift`;
+}
+
+/** Kleine Liste unter den Einträgen: je Kunde ein Nachweis, freiwillig, ohne Pop-up. */
+function nachweisListeHtml(tag) {
+  if (!nachweisAn()) return '';
+  const kunden = nachweisKunden(tag);
+  if (!kunden.length) return '';
+  return `
+    <div class="karte liste nachweisliste">
+      <div class="zeile still"><span class="links"><b>Leistungsnachweis</b><small>freiwillig, einer je Kunde und Tag</small></span></div>
+      ${kunden.map((k) => {
+        const n = S.nachweise?.[nachweisSchluessel(tag.datum, k)];
+        const symbol = !n ? '✍' : n.status === 'wartet' ? '⏳' : '✓';
+        return `<button type="button" class="zeile" data-a="nachweis" data-datum="${tag.datum}" data-kunde="${esc(k)}">
+          <span class="links"><span class="name">${esc(k)}</span><small class="${n?.fehler ? 'fehler' : ''}">${esc(nachweisStatus(n))}</small></span>
+          <span class="std nw-symbol ${n ? 'da' : ''}" aria-hidden="true">${symbol}</span></button>`;
+      }).join('')}
+    </div>`;
+}
+
+function nachweisFotosZeigen() {
+  const box = $('#dialog .nw-fotos');
+  if (!box || !L.nw) return;
+  box.innerHTML = L.nw.fotos.map((f) => `
+    <span class="nw-foto"><img src="data:image/jpeg;base64,${f.daten}" alt="Foto">
+      <button type="button" class="nw-weg" data-a="nwFotoWeg" data-id="${f.id}" aria-label="Foto entfernen">✕</button></span>`).join('')
+    + (L.nw.verkleinert ? '<span class="leise klein">Foto wird verkleinert …</span>' : '')
+    + (!L.nw.fotos.length && !L.nw.verkleinert ? '<span class="leise klein">Noch keine Fotos.</span>' : '');
+}
+
+async function nachweisDialog(datum, kunde) {
+  const tag = tagVon(datum);
+  if (!tag) return;
+  const person = S.anmeldung.person;
+  const meta = S.nachweise?.[nachweisSchluessel(datum, kunde)];
+  const alt = meta ? await NW.lesen(meta.id).catch(() => null) : null;
+  const jetzt = Date.now();
+  const eintraege = tag.eintraege.filter((e) => e.art === 'auftrag' && e.kunde === kunde);
+  const zeiten = eintraege.map((e) => ({ beginn: e.beginn, ende: e.ende ?? R.stempel(jetzt) }));
+  const dauer = eintraege.reduce((s, e) => s + R.eintragDauer(e, jetzt), 0);
+  const taetigkeit = [...new Set(eintraege.map((e) => e.taetigkeit).filter(Boolean))].join(', ');
+  L.nw = { fotos: alt ? [...alt.fotos] : [], modus: alt?.signiert === 'mitarbeiter' ? 'selbst' : 'kunde', feld: null, verkleinert: 0 };
+  const grundAlt = alt?.grund ?? '';
+  const grundWahl = NACHWEIS_GRUENDE.find((g) => grundAlt.startsWith(g)) ?? '';
+  const zeile = (k, v) => (v ? `<tr><th>${k}</th><td>${v}</td></tr>` : '');
+  dialogOeffnen({
+    titel: 'Leistungsnachweis', ok: 'Speichern', abbrechen: 'Überspringen', klasse: 'nachweis',
+    felder: () => `
+      <div class="nw-kopf">
+        <b>${esc(firma.firmenname || firma.appName)}</b>
+        <table class="nw-daten">
+          ${zeile('Kunde', esc(kunde))}${zeile('Datum', esc(R.datumLang(datum)))}
+          ${zeile('Zeiten', zeiten.map((z) => `${R.hm(z.beginn)}–${R.hm(z.ende)}`).join(', '))}
+          ${zeile('Dauer', `${R.dezimal(dauer)} Std.`)}${zeile('Tätigkeit', esc(taetigkeit))}${zeile('Mitarbeiter', esc(person.name))}
+        </table>
+      </div>
+      ${meta?.status === 'gespeichert' && !alt ? '<p class="warnung-text klein">Dieser Nachweis ist schon im Büro, aber nicht mehr auf diesem Handy. Speichern ersetzt ihn.</p>' : ''}
+      <label class="feld"><span>Ausgeführte Arbeiten (optional)</span><textarea name="arbeiten" rows="3" autocapitalize="sentences">${esc(alt?.arbeiten ?? taetigkeit)}</textarea></label>
+      ${person.fotos ? `
+        <div class="block"><b>Fotos</b>
+          <div class="nw-fotos"></div>
+          <div class="nw-fotoknoepfe">
+            <label class="knopf-klein">📷 Kamera<input type="file" accept="image/*" capture="environment" data-nwfoto hidden></label>
+            <label class="knopf-klein">🖼 Galerie<input type="file" accept="image/*" multiple data-nwfoto hidden></label>
+          </div>
+        </div>` : ''}
+      ${person.unterschrift ? `
+        <div class="block nw-sig">
+          <b>Unterschrift</b>
+          <div class="nw-modus">
+            <button type="button" class="chip" data-a="nwModus" data-modus="kunde">Kunde unterschreibt</button>
+            <button type="button" class="chip" data-a="nwModus" data-modus="selbst">Selbst signieren</button>
+          </div>
+          <div data-nw="selbst">
+            <label class="feld"><span>Grund</span><select name="grund"><option value="">bitte wählen</option>
+              ${NACHWEIS_GRUENDE.map((g) => `<option ${g === grundWahl ? 'selected' : ''}>${g}</option>`).join('')}</select></label>
+            <label class="feld" data-nw="sonstiges"><span>Grund beschreiben</span><input name="grundText" value="${esc(grundWahl === 'Sonstiges' ? grundAlt.replace(/^Sonstiges:?\s*/, '') : '')}"></label>
+            <p class="warnung-text klein">Eigene Unterschrift: Der Nachweis wird als „vom Mitarbeiter signiert“ gekennzeichnet und hat weniger Beweiskraft als die Unterschrift des Kunden.</p>
+          </div>
+          <p class="klein" data-nw="kunde">Mit Ihrer Unterschrift bestätigen Sie die oben genannten Arbeiten und Zeiten.</p>
+          <canvas class="nw-canvas" aria-label="Feld zum Unterschreiben"></canvas>
+          <div class="kopfzeile"><small class="leise">Mit dem Finger unterschreiben</small>
+            <button type="button" class="text" data-a="nwSigLoeschen">Löschen</button></div>
+          <div data-nw="kunde">${textFeld('unterzeichner', 'Name des Unterzeichners in Druckschrift', alt?.signiert === 'kunde' ? alt.unterzeichner : '', 'autocapitalize="words" autocomplete="off"')}</div>
+        </div>` : ''}
+      <p class="leise klein">Datenschutz: Name, Unterschrift und Fotos dienen nur dem Nachweis der Leistung und werden nach
+        ${S.einstellungen?.nachweis?.aufbewahrung ?? 10} Jahren gelöscht. Das Stempeln läuft davon unabhängig weiter.</p>`,
+    nachOeffnen: (el) => {
+      const c = el.querySelector('.nw-canvas');
+      if (c) L.nw.feld = NW.unterschriftsfeld(c, dialogPruefen, alt?.unterschrift || '');
+      nachweisFotosZeigen();
+    },
+    pruefen: (f) => {
+      const N = L.nw;
+      f.querySelectorAll('[data-nw="kunde"]').forEach((x) => { x.hidden = N.modus !== 'kunde'; });
+      f.querySelectorAll('[data-nw="selbst"]').forEach((x) => { x.hidden = N.modus !== 'selbst'; });
+      f.querySelectorAll('[data-a="nwModus"]').forEach((b) => b.classList.toggle('gewaehlt', b.dataset.modus === N.modus));
+      const sonst = f.querySelector('[data-nw="sonstiges"]');
+      if (sonst) sonst.hidden = f.elements.grund?.value !== 'Sonstiges';
+      const sig = N.feld && !N.feld.leer();
+      if (N.verkleinert) return { unvollstaendig: true };
+      if (sig && N.modus === 'kunde' && !f.elements.unterzeichner.value.trim()) {
+        return { unvollstaendig: true, vorschau: '<p class="leise klein">Bitte den Namen des Unterzeichners eintragen.</p>' };
+      }
+      if (sig && N.modus === 'selbst' && (!f.elements.grund.value || (f.elements.grund.value === 'Sonstiges' && !f.elements.grundText.value.trim()))) {
+        return { unvollstaendig: true, vorschau: '<p class="leise klein">Bitte den Grund für die eigene Unterschrift angeben.</p>' };
+      }
+      if (!sig && !N.fotos.length && !f.elements.arbeiten.value.trim()) return { unvollstaendig: true };
+      return {};
+    },
+    bestaetigen: (f) => {
+      const N = L.nw;
+      const sig = N.feld && !N.feld.leer();
+      const grund = N.modus === 'selbst' && sig
+        ? (f.elements.grund.value === 'Sonstiges' ? `Sonstiges: ${f.elements.grundText.value.trim()}` : f.elements.grund.value) : '';
+      const rec = {
+        id: alt?.id ?? meta?.id ?? neueId(), datum, kunde, zeiten, dauer, taetigkeit,
+        arbeiten: f.elements.arbeiten.value.trim(),
+        unterzeichner: sig ? (N.modus === 'kunde' ? f.elements.unterzeichner.value.trim() : person.name) : '',
+        signiert: sig ? (N.modus === 'selbst' ? 'mitarbeiter' : 'kunde') : '',
+        grund, unterschrift: sig ? N.feld.png() : '', fotos: N.fotos,
+        gesendet: (alt?.gesendet ?? []).filter((id) => N.fotos.some((x) => x.id === id)), status: 'wartet',
+      };
+      const schluessel = nachweisSchluessel(datum, kunde);
+      NW.schreiben(rec).then(() => {
+        S.nachweise = { ...S.nachweise, [schluessel]: { id: rec.id, status: 'wartet', signiert: '', unterzeichner: rec.unterzeichner, fotos: rec.fotos.length } };
+        sichern();
+        zeichnen();
+        nachweiseSenden();
+      }).catch((e) => melden(`Der Nachweis ließ sich auf dem Handy nicht speichern: ${e.message}`));
+      L.nw = null;
+      melden('Nachweis gespeichert.');
+    },
+  });
+}
+
+async function nachweisFotosHinzu(input) {
+  const N = L.nw;
+  if (!N) return;
+  const dateien = [...input.files].slice(0, Math.max(0, 30 - N.fotos.length));
+  input.value = '';
+  N.verkleinert += dateien.length;
+  nachweisFotosZeigen();
+  dialogPruefen();
+  for (const datei of dateien) {
+    try {
+      N.fotos.push({ id: neueId(), daten: await NW.verkleinern(datei) });
+    } catch (e) {
+      melden(e.message);
+    }
+    N.verkleinert--;
+    if (L.nw === N) {
+      nachweisFotosZeigen();
+      dialogPruefen();
+    }
+  }
+}
+
+/** Wartende Nachweise übertragen: erst die Fotos einzeln, dann Unterschrift und Angaben. */
+async function nachweiseSenden() {
+  if (L.nwLaeuft || !S.anmeldung?.token || !nachweiseWartend()) return;
+  L.nwLaeuft = true;
+  try {
+    for (const [schluessel, meta] of Object.entries(S.nachweise)) {
+      if (meta.status !== 'wartet') continue;
+      const n = await NW.lesen(meta.id);
+      if (!n) {
+        delete S.nachweise[schluessel];
+        continue;
+      }
+      let fehler = null;
+      for (const f of n.fotos) {
+        if (n.gesendet.includes(f.id)) continue;
+        const a = await senden({ aktion: 'nachweisFoto', token: S.anmeldung.token, nachweisId: n.id, fotoId: f.id, datum: n.datum, kunde: n.kunde, daten: f.daten });
+        if (!a.ok) {
+          if (a.abgemeldet) return abgemeldet();
+          fehler = a.fehler;
+          break;
+        }
+        n.gesendet.push(f.id);
+        await NW.schreiben(n);
+      }
+      if (!fehler) {
+        const a = await senden({
+          aktion: 'nachweisSpeichern', token: S.anmeldung.token, nachweis: {
+            id: n.id, datum: n.datum, kunde: n.kunde, zeiten: n.zeiten, dauer: n.dauer, taetigkeit: n.taetigkeit,
+            arbeiten: n.arbeiten, unterzeichner: n.unterzeichner, signiert: n.signiert, grund: n.grund,
+            unterschrift: n.unterschrift, fotos: n.fotos.map((f) => f.id), firma: firma.firmenname || firma.appName,
+          },
+        });
+        if (a.ok) {
+          n.status = 'gespeichert';
+          await NW.schreiben(n);
+          S.nachweise[schluessel] = { id: n.id, status: 'gespeichert', signiert: a.nachweis.signiert, unterzeichner: a.nachweis.unterzeichner, fotos: n.fotos.length };
+        } else {
+          if (a.abgemeldet) return abgemeldet();
+          if (/noch nicht angekommen/.test(a.fehler)) {
+            n.gesendet = [];
+            await NW.schreiben(n);
+          }
+          fehler = a.fehler;
+        }
+      }
+      if (fehler) S.nachweise[schluessel] = { ...meta, fehler };
+      sichern();
+    }
+    L.offline = false;
+  } catch (e) {
+    // Ohne Netz oder bei einem unerwarteten Fehler: Der Nachweis bleibt auf dem Handy und wird später erneut gesendet.
+    if (e instanceof Offline) L.offline = true;
+    else console.error(e);
+  } finally {
+    L.nwLaeuft = false;
+    sichern();
+    zeichnen();
+  }
+}
+
 // ---------------------------------------------------------------- Bedienung
 
 const aktionen = {
@@ -905,6 +1300,35 @@ const aktionen = {
   auftragWaehlen: auftragDialog,
   stoppen: eintragStoppen,
   pause: () => eintragStarten('pause'),
+  verlaufLaden: (d) => verlaufLaden(d.datum),
+  nachweis: (d) => nachweisDialog(d.datum, d.kunde),
+  nwModus: (d) => {
+    if (!L.nw) return;
+    L.nw.modus = d.modus;
+    dialogPruefen();
+  },
+  nwSigLoeschen: () => L.nw?.feld?.loeschen(),
+  nwFotoWeg: (d) => {
+    if (!L.nw) return;
+    L.nw.fotos = L.nw.fotos.filter((f) => f.id !== d.id);
+    nachweisFotosZeigen();
+    dialogPruefen();
+  },
+  hinweisBestaetigen: async (d) => {
+    try {
+      const a = await senden({ aktion: 'hinweisBestaetigen', token: S.anmeldung.token, jahr: Number(d.jahr) });
+      if (!a.ok) {
+        melden(a.fehler);
+        return;
+      }
+      S.urlaubHinweis = null;
+      sichern();
+      melden('Danke, das Büro sieht deine Bestätigung.');
+    } catch (e) {
+      if (!(e instanceof Offline)) throw e;
+      melden('Keine Verbindung. Bitte später noch einmal.');
+    }
+  },
   weiter: () => {
     const t = [...S.tage].reverse().find(R.istOffen);
     const a = t && [...t.eintraege].reverse().find((e) => e.art === 'auftrag');
@@ -923,6 +1347,10 @@ const aktionen = {
   ansicht: (d) => {
     L.ansicht = d.ansicht;
     if (d.ansicht === 'buero') liveLaden();
+    if (d.ansicht === 'konto') {
+      kontoLaden();
+      urlaubLaden();
+    }
     zeichnen();
     window.scrollTo(0, 0);
   },
@@ -974,6 +1402,11 @@ document.addEventListener('input', (ereignis) => {
   if (ereignis.target.closest('#dialog')) dialogPruefen();
 });
 
+document.addEventListener('change', (ereignis) => {
+  if (ereignis.target.matches('[data-nwfoto]')) nachweisFotosHinzu(ereignis.target);
+  else if (ereignis.target.closest('#dialog')) dialogPruefen();
+});
+
 // ---------------------------------------------------------------- Start
 
 function starten() {
@@ -985,6 +1418,7 @@ function starten() {
   });
   zeichnen(true);
   abgleichen().then(uebertragen);
+  NW.aufraeumen(heute()).catch(() => {});
 
   // Uhr weiterdrehen; Formulare in Dialogen bleiben dabei unberührt.
   setInterval(() => {

@@ -117,3 +117,69 @@ section.karte { display: flex; flex-direction: column; gap: .5rem; padding: 1rem
 .schalter.folgt, .schalter.fest { opacity: .55; }
 .schalter.folgt .marke { font-size: .75rem; }
 section.karte select { min-height: 42px; padding: 0 .5rem; border-radius: 8px; border: 1.5px solid #c4c7cc; background: #fff; font: inherit; }
+
+/* Zeitkonto (Stufe 2) */
+.zahl.minus { color: #b42318; }
+tr.storniert td { text-decoration: line-through; color: #888; }
+tr.storniert td:last-child { text-decoration: none; }
+.marke.offen { background: #fff4d6; color: #7a5200; }
+.feld.eingerueckt { margin: -.25rem 0 .75rem 0; max-width: 16rem; }
+fieldset .haken small { display: block; margin-left: 1.9rem; }
+#dialog .feld select { min-height: 42px; padding: .3rem .6rem; border: 1.5px solid #c4c7cc; border-radius: 8px; font: inherit; background: #fff; }
+#dialog .feld select:focus { outline: 2px solid var(--primaer); border-color: transparent; }
+
+/* Urlaub und Abwesenheiten (Stufe 3) */
+.zelle.abw { font-weight: 700; font-size: .8rem; border: 0; }
+.abw-U { background: #d8ecff; color: #0b4f8a; }
+.abw-K { background: #fde2e1; color: #9b1c1c; }
+.abw-BS { background: #ece4ff; color: #4b2a99; }
+.abw-FZA { background: #dff5e3; color: #1e6b33; }
+.abw-UB { background: #eceff3; color: #555; }
+.abw-S { background: #fff1cc; color: #7a5200; }
+span.zelle.abw { display: inline-block; min-width: 2rem; text-align: center; border-radius: 6px; padding: .1rem .3rem; }
+.zelle.klein { min-width: 2rem; min-height: 0; padding: .1rem .4rem; }
+.zelle.gewaehlt { outline: 3px solid var(--primaer); outline-offset: -3px; }
+.planer td.zuviele { background: #fde2e1; color: #9b1c1c; font-weight: 700; }
+.planer .zelle.leer:disabled { background: transparent; cursor: default; }
+td.aktionen { white-space: nowrap; }
+td.aktionen .text, .dateiknopf { margin-right: .6rem; }
+.dateiknopf { color: var(--primaer); font-weight: 600; cursor: pointer; }
+.feld.eingerueckt, .haken.eingerueckt { margin-left: 1rem; }
+@media print {
+  .bkopf, .leiste button, .leiste select, .nicht-drucken, .meldung, .warnung-text { display: none !important; }
+  .bmain { padding: 0; }
+  .planer .zelle { min-width: 0; }
+  .tabellenrahmen { box-shadow: none; overflow: visible; }
+}
+.planer th, .planer td { padding: .2rem 1px; font-size: .8rem; }
+.planer .zelle { min-width: 1.75rem; width: 100%; min-height: 1.9rem; padding: 0; }
+.planer th.name { min-width: 9rem; }
+
+/* Stufe 4: Nachträge, Änderungsverlauf, Lohnexport */
+.zelle.aus { color: #d5d8dc; cursor: default; }
+.zelle.aus:hover { background: none; }
+details.verlauf { margin: 0.6rem 0; font-size: 0.9rem; }
+details.verlauf summary { cursor: pointer; color: var(--primaer); }
+.verlaufliste { margin-top: 0.4rem; display: grid; gap: 0.25rem; max-height: 12rem; overflow: auto; }
+.export-einrichten { margin-top: 1.2rem; max-width: 46rem; }
+.export-einrichten .raster { display: flex; flex-wrap: wrap; gap: 0.8rem; }
+.tabelle.kompakt td { padding: 0.2rem 0.5rem; }
+.tabelle.kompakt input:not([type="checkbox"]) { width: 100%; min-width: 10rem; padding: 0.3rem 0.4rem; }
+ul.hinweise { margin: 0.6rem 0; padding-left: 1.2rem; }
+.nachtraginfo { width: 9.5rem; max-width: 9.5rem; font-size: .75rem; line-height: 1.25; }
+
+/* Stufe 5: Leistungsnachweise */
+.nw-marke { display: inline-block; padding: .05rem .45rem; border-radius: 6px; background: #eef2f7; font-size: .85rem; }
+.nw-marke.kunde { background: #e3f4e8; color: #17603a; }
+.nw-marke.selbst { background: #fde8e7; color: #a4251c; font-weight: 600; }
+tr.selbst td { background: #fff8f7; }
+.knoepfe-zeile { white-space: nowrap; display: inline-flex; gap: .6rem; align-items: center; }
+.nw-tag { margin: .6rem 0; }
+.nw-tagzeile { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; padding: .3rem 0; border-bottom: 1px solid #edf0f3; }
+.nw-tagzeile .nw-ansicht { flex-basis: 100%; }
+.nw-galerie { display: flex; flex-wrap: wrap; gap: .5rem; margin: .5rem 0; }
+.nw-galerie img { width: 9rem; height: 9rem; object-fit: cover; border-radius: 8px; border: 1px solid #d8dde3; }
+.nw-unterschrift img { max-width: 100%; height: 7rem; border-bottom: 1px solid #333; background: #fff; }
+.nw-selbst { color: #a4251c; font-weight: 600; border: 1px solid #a4251c; border-radius: 8px; padding: .4rem .6rem; }
+.nw-arbeiten { white-space: pre-wrap; background: #f6f7f9; border-radius: 8px; padding: .5rem .7rem; }
+.leiste.filter { flex-wrap: wrap; gap: .6rem; }
